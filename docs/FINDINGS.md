@@ -209,7 +209,7 @@ image source; they become persistent at the next reflash.
 
 9. **Live scan verified the radio + driver.** `wpa_supplicant -B -Dnl80211 -iwlan0 -C…` + `wpa_cli
    scan` + `scan_results` → home AP **"YOUR_SSID" @ -37 dBm** (2.4 GHz, WPA2-PSK+SAE), +2 more
-   YOUR_SSID radios + Online.nl_F951. Proves radio → gen4m nl80211 → wpa_cli all work.
+   YOUR_SSID radios + NEIGHBOR_AP_SSID. Proves radio → gen4m nl80211 → wpa_cli all work.
    **Association is the only step left — it needs the user's PSK.**
 
 ## 2026-12-12 session — our own OS boots to a root console (v3)

@@ -20,7 +20,7 @@ export HOME=/root
 klog() { echo "[init] $*" > /dev/kmsg 2>/dev/null; }
 
 # distro version marker — queryable over SSH: cat /etc/r1distro-version
-echo "v4.3" > /etc/r1distro-version 2>/dev/null
+echo "v4.4" > /etc/r1distro-version 2>/dev/null
 
 # ---- 1. minimal pseudo-filesystems -------------------------------------------------
 mount -t proc   proc   /proc          2>/dev/null
@@ -135,6 +135,21 @@ else
     klog "WARNING: could not mount /data (mmcblk0p45) — running WITHOUT persistence"
 fi
 
+# 6a3. Time state (v4.4): the kernel already seeded the clock from rtc0 (CONFIG_RTC_HCTOSYS,
+# MT6397 PMIC RTC). Log what we got so boot skew is visible in kmsg even if NTP never runs;
+# the one-shot NTP step follows in 6f2.
+RTCD=$(cat /sys/class/rtc/rtc0/dev 2>/dev/null)
+if [ ! -e /dev/rtc0 ] && [ -n "$RTCD" ]; then
+    # mdev normally creates this node; fall back to manual mknod (sysfs dev is "major:minor")
+    RTCMAJ=${RTCD%%:*}; RTCMIN=${RTCD##*:}
+    mknod -m 660 /dev/rtc0 c "$RTCMAJ" "$RTCMIN" 2>/dev/null
+fi
+klog "time: sysdate=$(date -u '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo unknown) rtc=$( [ -e /dev/rtc0 ] && /sbin/hwclock -f /dev/rtc0 2>/dev/null || echo 'no rtc0' )"
+YEAR=$(date +%Y 2>/dev/null)
+if [ -z "$YEAR" ] || [ "$YEAR" -lt 2024 ]; then
+    klog "WARNING: clock looks unset or stale (year ${YEAR:-?}) — 6f2 will try NTP once online"
+fi
+
 # 6a2. mark this boot's slot successful (r1metal's mark_booted). Without this LK falls
 # back to the other slot after ~7 unsuccessful tries. This runs from init only, so an
 # early kernel panic never reaches it and still falls back — the r1metal safety net on
@@ -197,6 +212,25 @@ if [ -f "$R1D/wifi.conf" ]; then
     if [ -n "$WIP" ]; then klog "wifi: auto-connected, IPv4 $WIP"; else klog "wifi: auto-connect failed — run wifi-join on the console"; fi
 else
     klog "wifi: no saved config — run 'wifi-join' on the console to get online"
+fi
+
+# 6f2. One-shot NTP step (v4.4) — runs BEFORE tailscaled (6g) so the tailnet node
+# connects with a plausible clock. Non-fatal: any failure leaves the RTC-seeded clock.
+# Bounded: 2 peers x timeout 6 s => at most ~12 s added to boot; ~0 s when peer 1 works.
+if [ -n "$WIP" ]; then
+    for NS in time.cloudflare.com pool.ntp.org; do
+        if timeout 6 /usr/sbin/ntpd -nq -p "$NS" >/dev/null 2>&1; then
+            klog "time: NTP stepped from $NS, now $(date -u '+%Y-%m-%d %H:%M:%S')"
+            # keep the RTC current (CONFIG_RTC_SYSTOHC is off, so nothing else does this)
+            /sbin/hwclock -w -f /dev/rtc0 2>/dev/null \
+                && klog "time: RTC written back from system clock" \
+                || klog "WARNING: hwclock -w failed (RTC not updated)"
+            break
+        fi
+        klog "time: NTP peer $NS failed/unreachable"
+    done
+else
+    klog "time: no IPv4 yet — skipping NTP (clock stays RTC-seeded)"
 fi
 
 # 6g. tailscaled autostart (v4.3): if deployed on /data, reconnect the tailnet node.

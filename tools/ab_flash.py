@@ -27,9 +27,12 @@ crates/funcore/src/hw/slots.rs + crates/impshell/src/storage/slots.rs:
   [14]     slot b info byte   (same layout)
   [28:32]  crc32 of [0:28], little-endian   (standard zlib CRC-32, verified against
            both the live block and r1metal's own STOCK test vector)
-Boot rule (verified on hardware): LK boots the *successful* slot with the HIGHEST
-priority. Reboot MUST be `reboot -f` — a plain `reboot` is swallowed on this
-device (the orderly-shutdown path hangs; uptime never resets).
+Boot rule (verified on hardware + rollback research 2026-12-13): LK boots the
+highest-priority slot that is not exhausted; an UNMARKED (successful=0) high-prio
+slot IS selected and boots, accumulating tries until init marks it — or LK falls
+back to the other slot after ~7 failed boots. Reboot MUST be `reboot -f` — a plain
+`reboot` is swallowed on this device (the orderly-shutdown path hangs; uptime never
+resets).
 
 Usage:
   python3 ab_flash.py IMAGE [--host IP] [--sha SHA256] [--slot a|b]
@@ -145,9 +148,14 @@ def parse_control_block(cb):
 def build_switch_block(cb, target):
     """Return (new_block, parsed) activating `target`.
 
-    Preserves each slot's tries+successful bits; sets target prio=15 and the other
-    slot prio=14 (so the target boots first, the other remains an automatic
-    fallback); recomputes crc32. Raises ValueError on bad magic or crc.
+    v4.4 marking strategy (research/ab-rollback-semantics.md, 2026-12-13): write the
+    target slot FRESH — prio 15, tries 0, successful 0 — the same state LK's own
+    set_active leaves after a vendor flash. A panic-before-init image then accumulates
+    tries and LK auto-falls-back to the other slot after ~7 attempts (proven twice on
+    this device), under BOTH candidate LK models; pre-marking the target successful
+    would forfeit that guarantee under the "marked = trusted" model. The other slot —
+    the running, known-good one — is forced prio 14 + successful 1 so the fallback
+    boots immediately. Recomputes crc32. Raises ValueError on bad magic or crc.
     """
     p = parse_control_block(cb)
     if not p["magic_ok"]:
@@ -156,10 +164,10 @@ def build_switch_block(cb, target):
         raise ValueError("control-block crc mismatch (stored %08x != calc %08x)"
                          % (p["stored_crc"], p["calc_crc"]))
     b = bytearray(cb)
-    other = "b" if target == "a" else "a"
     t_off, o_off = (12, 14) if target == "a" else (14, 12)
-    b[t_off] = (b[t_off] & 0xF0) | 0x0F     # target -> prio 15
-    b[o_off] = (b[o_off] & 0xF0) | 0x0E     # other  -> prio 14 (fallback)
+    b[t_off]     = 0x0F                      # target: prio 15, tries 0, successful 0
+    b[t_off + 1] = 0x00                      # clear any stale state byte (stock 0x00)
+    b[o_off]     = (b[o_off] & 0x70) | 0x8E  # other: keep tries, successful=1, prio 14
     crc = zlib.crc32(bytes(b[0:28])) & 0xFFFFFFFF
     b[28:32] = crc.to_bytes(4, "little")
     return bytes(b), p
