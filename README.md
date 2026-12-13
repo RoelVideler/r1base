@@ -1,0 +1,109 @@
+# r1base
+
+A clean, general-purpose Linux base for the **Rabbit R1** (MediaTek MT6765) — built so other
+people can build on it, not a locked appliance.
+
+The device boots a small busybox-initramfs distro on top of **r1metal's proven 4.19.191 kernel**
+(kernel/dtb/cmdline byte-identical to their release boot.img; only the ramdisk is ours). Out of
+the box you get:
+
+- **USB console** — CDC-ACM serial gadget (1d6b:0104) + respawned shell; pstore/ramoops captures panics
+- **WiFi auto-join** at boot (wpa_supplicant + a static udhcpc helper; config lives on `/data`)
+- **SSH** (dropbear, host key persisted on `/data`, PTY/devpts support)
+- **Tailscale** (tailscaled autostart with persistent state — the stable remote address; the
+  device's WiFi MAC randomizes per boot, so the tailnet IP is the one to use)
+- **Hardware watchdog** fed by init — kernel-level hangs self-recover without physical access
+- **Wireless A/B self-flash** (`tools/ab_flash.py`) — write the *inactive* boot slot over the
+  network, flip the `para` control-block priority, `reboot -f`. Proven in both directions on-device.
+
+## The one weird trick: A/B slot switching
+
+The eMMC **hardware-write-protects the active boot slot** — `dd` to it is silently rejected
+(dmesg: `write protection violation`, read-back unchanged) and `blockdev --setrw` clears only the
+soft flag. The protection tracks whichever slot is *currently booted*, symmetrically. So the
+supported update path is:
+
+1. Write the image to the **inactive** boot slot (`blockdev --setrw` + `dd` + `sync`).
+2. **Read-back sha256 must match** — dd's exit status proves nothing here (page cache).
+3. Rewrite the 32-byte `para` control block (`BCAB` magic @ +0x800): target slot priority 15,
+   other 14, both "successful", standard zlib CRC-32 (little-endian) recomputed over bytes[0:28].
+4. `reboot -f` — a plain `reboot` is silently swallowed on this device.
+
+The old slot stays an automatic fallback, and USB fastboot + your own stock dump is the recovery
+floor. `tools/ab_flash.py` implements exactly this, with read-back gates at every step.
+
+## Requirements
+
+- A Rabbit R1 (MT6765) + USB-C cable
+- A host with Docker — all arm64 userspace is built/fetched inside `--platform linux/arm64`
+  containers (nothing installed system-wide)
+- **r1metal's release boot.img** — the kernel/dtb base, GPL-2.0, from
+  [nesdeq/r1metal-rabbit-r1-source](https://github.com/nesdeq/r1metal-rabbit-r1-source).
+  Not redistributed here.
+- **Your own stock firmware dump** of your R1. Not redistributed here.
+
+## Build
+
+Run the `work/` scripts from the repo root.
+
+1. Put r1metal's boot.img at `base/r1metal-boot.img` (or set `R1METAL_BOOT_IMG`).
+2. Stage the userspace into `initramfs/root/`: busybox, wpa_supplicant + its lib closure,
+   dropbear + skarnet libs, the tailscale release binary, and our static helpers built from the
+   C sources in `work/` (`mark_slot.c`, `udhcpc_helper.c`, `wifi_power.c`,
+   `reboot_bootloader.c`). The exact docker toolchain commands are documented in
+   [docs/FINDINGS.md](docs/FINDINGS.md).
+3. `python3 work/build_cpio.py` → newc cpio (byte-matches r1metal's cpio writer format), then
+   compress to **LZ4 legacy** (magic `0x02214c18`) → `initramfs/initramfs.lz4` (exact command in
+   FINDINGS).
+4. `python3 work/pack_r1distro.py` → `bootimg/r1distro-boot.img`. It swaps ONLY the ramdisk and
+   self-tests that kernel/dtb/cmdline round-trip byte-identical. Env overrides: `R1METAL_BOOT_IMG`,
+   `R1_RAMDISK`, `R1_OUT`.
+
+## Flash
+
+- **First time (USB):** enter fastboot and flash a boot slot — the window-catch procedure and
+  helper scripts are in FINDINGS (`tools/trig_flash.py` & friends are kept for reference; set
+  your device serial first).
+- **Every time after that (wireless):**
+
+  ```
+  python3 tools/ab_flash.py bootimg/r1distro-boot.img --sha <sha256> --host <R1_TAILNET_IP> [--dry-run]
+  ```
+
+  It reads the *live* `para` control block, refuses to touch the active slot, verifies every step
+  by read-back sha256, flips boot priority only if the image write verified, then `reboot -f`s and
+  polls until the device returns on the expected slot.
+
+## Repo layout
+
+- `init/init.sh` — the entire boot sequence (console → watchdog → /data → mark_slot → WiFi → SSH
+  → tailscale); deployed as `/init.sh` in the initramfs
+- `work/` — boot.img packing (`pack_boot.py`, `pack_r1distro.py`), cpio building, host-side
+  helpers (console, file push), and the C helper sources
+- `tools/` — `ab_flash.py` (the flasher) + historical fastboot-era scripts
+- `docs/FINDINGS.md` — the full engineering log: bring-up, boot-loop forensics, the eMMC
+  write-protection discovery, control-block reverse engineering, and session history
+
+## Verified status
+
+On-device verified: console, WiFi auto-join, SSH + PTY, tailscale node persistence across
+reboots, and wireless A/B self-flash in **both** directions. Known quirks (plain `reboot`
+swallowed, WiFi MAC randomization, active-slot write protection) are documented in FINDINGS.
+
+## Companion repo
+
+**[r1walkie](https://github.com/RoelVideler/r1walkie)** — the appliance this base is designed
+for: a walkie-talkie terminal for Hermes Agent. Voice I/O on the device; STT/TTS/LLM stay on
+your own hardware over tailnet.
+
+## License & credit
+
+Our code: **GPL-2.0-or-later** (see `LICENSE`). The kernel/dtb come from
+[r1metal](https://github.com/nesdeq/r1metal-rabbit-r1-source) (GPL-2.0, nesdeq and
+contributors) — this project builds on their kernel work, and `work/mark_slot.c` is our own
+implementation of the `para` control-block format they document. Not affiliated with Rabbit Corp.
+
+## Disclaimer
+
+Modding your R1 can brick it. Your device, your responsibility — keep a stock dump and a
+known-good slot before experimenting.

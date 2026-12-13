@@ -1,0 +1,215 @@
+#!/bin/sh
+# Rabbit R1 — distro console bring-up, init v2.
+#
+# Kernel layer: r1metal's proven 4.19.191-r1metal (kernel+dtb+cmdline byte-identical
+# to their release boot.img; verified). ONLY the ramdisk is ours.
+#
+# v2 changes vs the p0 attempt that boot-looped silently:
+#   - console gadget is brought up FIRST and everything is logged to /dev/kmsg,
+#     so a panic is recoverable from pstore/ramoops even if the gadget dies.
+#   - watchdog is fed hard (held fd, 5 s ping) so a healthy init is never reset.
+#   - fewer moving parts; each step logs success/failure to kmsg.
+#
+# Goal of this stage: a CDC-ACM console on USB (1d6b:0104) + an interactive shell.
+# Networking (wifi/ssh/tailscale) comes once we can SEE the box.
+
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+export HOME=/root
+
+# log to the kernel ring buffer (captured by pstore + streamed to the gadget later)
+klog() { echo "[init] $*" > /dev/kmsg 2>/dev/null; }
+
+# distro version marker — queryable over SSH: cat /etc/r1distro-version
+echo "v4.3" > /etc/r1distro-version 2>/dev/null
+
+# ---- 1. minimal pseudo-filesystems -------------------------------------------------
+mount -t proc   proc   /proc          2>/dev/null
+mount -t sysfs  sysfs  /sys           2>/dev/null
+mount -t tmpfs  tmpfs  /tmp           2>/dev/null
+
+# ---- 2. /dev (DEVTMPFS is OFF in this kernel: mknod the basics, then mdev) ----------
+mkdir -p /dev/pts /dev/input /dev/shm 2>/dev/null
+# v4.3: devpts must be mounted AFTER /dev/pts exists (dropbear PTYs for interactive SSH)
+mount -t devpts devpts /dev/pts 2>/dev/null && klog "devpts mounted at /dev/pts (SSH PTY support)"
+mknod -m 600 /dev/console  c 5 1   2>/dev/null
+mknod -m 666 /dev/null     c 1 3   2>/dev/null
+mknod -m 666 /dev/zero     c 1 5   2>/dev/null
+mknod -m 444 /dev/kmsg     c 1 11  2>/dev/null
+mknod -m 666 /dev/tty      c 5 0   2>/dev/null
+mknod -m 666 /dev/random   c 1 8   2>/dev/null
+mknod -m 666 /dev/urandom  c 1 9   2>/dev/null
+mknod -m 600 /dev/watchdog c 10 130 2>/dev/null
+
+MDEV=""
+for c in /sbin/mdev /bin/mdev; do [ -x "$c" ] && MDEV="$c" && break; done
+if [ -n "$MDEV" ]; then
+    echo "$MDEV" > /proc/sys/kernel/hotplug 2>/dev/null
+    "$MDEV" -s 2>/dev/null
+    klog "mdev populated /dev"
+else
+    klog "WARNING: no mdev applet"
+fi
+
+klog "init v2 up: $(cat /proc/version 2>/dev/null | cut -c1-60)"
+
+# ---- 3. feed the watchdog (held fd, ping every 5 s) ---------------------------------
+# The bootloader leaves the hardware watchdog armed; r1metal pings it every 15.5 s.
+# We hold the device open and ping faster, so a healthy init is never reset.
+(
+    i=0
+    while [ ! -e /dev/watchdog ] && [ "$i" -lt 40 ]; do sleep 0.25; i=$((i + 1)); done
+    if [ ! -e /dev/watchdog ]; then klog "watchdog: /dev/watchdog never appeared"; exit 0; fi
+    if ! exec 3> /dev/watchdog 2>/dev/null; then klog "watchdog: open failed"; exit 0; fi
+    klog "watchdog: feeding (timeout 20, ping 5s)"
+    while true; do echo 20 >&3 2>/dev/null; sleep 5; done
+) &
+
+# ---- 4. CDC-ACM console gadget (1d6b:0104) — the observability channel --------------
+CFG=""
+for d in /sys/kernel/config /config; do
+    mkdir -p "$d" 2>/dev/null
+    if mount -t configfs configfs "$d" 2>/dev/null; then CFG="$d"; break; fi
+done
+[ -z "$CFG" ] && klog "configfs would not mount — gadget impossible"
+
+udc=""
+if [ -n "$CFG" ]; then
+    i=0
+    while [ "$i" -lt 120 ]; do
+        udc=$(ls /sys/class/udc 2>/dev/null | head -n 1)
+        [ -n "$udc" ] && break
+        sleep 0.25; i=$((i + 1))
+    done
+fi
+
+if [ -n "$udc" ]; then
+    G="$CFG/usb_gadget/r1"
+    mkdir -p "$G/strings/0x409" "$G/functions" "$G/configs/c.1" 2>/dev/null
+    echo 0x1d6b            > "$G/idVendor"                    2>/dev/null
+    echo 0x0104            > "$G/idProduct"                   2>/dev/null
+    echo "r1-distro-v2"    > "$G/strings/0x409/serialnumber"  2>/dev/null
+    echo "Rabbit"          > "$G/strings/0x409/manufacturer"  2>/dev/null
+    echo "r1 distro console" > "$G/strings/0x409/product"     2>/dev/null
+    mkdir -p "$G/functions/acm.usb0" 2>/dev/null
+    ln -sf "$G/functions/acm.usb0" "$G/configs/c.1/acm.usb0" 2>/dev/null
+    if echo "$udc" > "$G/UDC" 2> /tmp/udc.err; then
+        klog "gadget bound to $udc"
+    else
+        klog "gadget bind FAILED (udc=$udc): $(cat /tmp/udc.err 2>/dev/null)"
+    fi
+else
+    klog "no UDC appeared within 30s (configfs=$CFG)"
+fi
+
+# ---- 5. ttyGS0: stream the kernel log + spawn a respawned shell ---------------------
+i=0
+while [ ! -e /dev/ttyGS0 ] && [ "$i" -lt 60 ]; do
+    [ -n "$MDEV" ] && "$MDEV" -s 2>/dev/null
+    if [ -e /sys/class/tty/ttyGS0/dev ]; then
+        set -- $(cat /sys/class/tty/ttyGS0/dev 2>/dev/null)
+        [ $# -eq 2 ] && mknod -m 666 /dev/ttyGS0 c "$1" "$2" 2>/dev/null
+    fi
+    sleep 0.25; i=$((i + 1))
+done
+
+if [ -e /dev/ttyGS0 ]; then
+    klog "console up: shell on /dev/ttyGS0 (kernel log via dmesg on demand)"
+    ( while true; do
+          [ -e /dev/ttyGS0 ] || { sleep 1; continue; }
+          /bin/sh -i </dev/ttyGS0 >/dev/ttyGS0 2>&1
+          sleep 1
+      done ) &
+else
+    klog "gadget state unresolved — /dev/ttyGS0 never appeared"
+fi
+
+# ---- 6. networking: persistence + WiFi + SSH (v4) -----------------------------------
+R1D=/data/r1distro
+
+# 6a. persistent storage (f2fs userdata). Without this nothing survives a reboot.
+mkdir -p /data
+if mount -t f2fs /dev/mmcblk0p45 /data 2>/dev/null; then
+    klog "/data mounted (f2fs userdata)"
+    mkdir -p "$R1D/dropbear" /root/.ssh
+else
+    klog "WARNING: could not mount /data (mmcblk0p45) — running WITHOUT persistence"
+fi
+
+# 6a2. mark this boot's slot successful (r1metal's mark_booted). Without this LK falls
+# back to the other slot after ~7 unsuccessful tries. This runs from init only, so an
+# early kernel panic never reaches it and still falls back — the r1metal safety net on
+# the other slot stays intact. Output is logged so the console/dmesg can confirm it.
+if [ -x /sbin/mark_slot ]; then
+    if MSOUT=$(/sbin/mark_slot 2>&1); then
+        klog "slot: $MSOUT"
+    else
+        klog "WARNING: mark_slot failed: $MSOUT"
+    fi
+fi
+
+# 6b. WiFi radio on (MediaTek gen4m, via the wifi_power ioctl helper)
+if [ -x /sbin/wifi_power ]; then
+    /sbin/wifi_power >/dev/null 2>&1 && klog "wifi: radio powered on" || klog "WARNING: wifi_power failed"
+fi
+
+# 6c. SSH host key — generated once, kept on /data so clients never see it change
+BK="$R1D/dropbear/ssh_host_ed25519_key"
+if [ ! -f "$BK" ]; then
+    /usr/sbin/dropbearkey -t ed25519 -f "$BK" >/dev/null 2>&1
+fi
+if [ ! -f "$BK" ]; then
+    BK="$R1D/dropbear/ssh_host_rsa_key"
+    /usr/sbin/dropbearkey -t rsa -s 2048 -f "$BK" >/dev/null 2>&1
+fi
+
+# 6d. SSH login material the user may have staged on /data
+if [ -f "$R1D/authorized_keys" ]; then
+    cat "$R1D/authorized_keys" >> /root/.ssh/authorized_keys 2>/dev/null
+    chmod 700 /root/.ssh 2>/dev/null
+    chmod 600 /root/.ssh/authorized_keys 2>/dev/null
+    klog "ssh: installed authorized_keys from /data"
+fi
+if [ -f "$R1D/rootpw" ]; then
+    printf 'root:%s\n' "$(head -1 "$R1D/rootpw")" | chpasswd 2>/dev/null \
+        && klog "ssh: root password applied from /data/rootpw"
+fi
+
+# 6e. start SSH (dropbear daemonises; reachable once an interface has an address)
+if [ -f "$BK" ]; then
+    /usr/sbin/dropbear -r "$BK" -p 22 >/dev/null 2>&1 &
+    klog "ssh: dropbear listening on :22"
+else
+    klog "WARNING: no SSH host key could be made — dropbear NOT started"
+fi
+
+# 6f. auto-connect WiFi when wifi-join has saved a config
+if [ -f "$R1D/wifi.conf" ]; then
+    klog "wifi: auto-connecting from saved config"
+    mkdir -p /var/run/wpa_supplicant
+    /sbin/wpa_supplicant -B -Dnl80211 -iwlan0 -c"$R1D/wifi.conf" 2>/dev/null
+    i=0
+    while [ $i -lt 20 ]; do
+        /sbin/wpa_cli -p /var/run/wpa_supplicant status 2>/dev/null | grep -q 'wpa_state=COMPLETED' && break
+        sleep 1; i=$((i + 1))
+    done
+    /sbin/udhcpc -i wlan0 -s /sbin/udhcpc_helper -q -n -t 5 >/dev/null 2>&1
+    WIP=$(/sbin/ip addr show wlan0 2>/dev/null | awk '/inet /{sub("/.*", "", $2); print $2; exit}')
+    if [ -n "$WIP" ]; then klog "wifi: auto-connected, IPv4 $WIP"; else klog "wifi: auto-connect failed — run wifi-join on the console"; fi
+else
+    klog "wifi: no saved config — run 'wifi-join' on the console to get online"
+fi
+
+# 6g. tailscaled autostart (v4.3): if deployed on /data, reconnect the tailnet node.
+# The node key persists in --state on /data, so this comes back online with no re-auth.
+if [ -x /data/tailscale/tailscaled ]; then
+    /data/tailscale/tailscaled --state=/data/tailscale/tailscaled.state >/dev/null 2>&1 &
+    klog "tailscale: tailscaled starting (state on /data)"
+else
+    klog "tailscale: /data/tailscale/tailscaled not found — skipping autostart"
+fi
+
+klog "networking stage complete"
+
+# ---- 7. hold -------------------------------------------------------------------------
+klog "init v4 holding: console + wifi + ssh"
+while true; do sleep 30; done

@@ -1,0 +1,25 @@
+# build artifacts, binaries, staged userspace — never commit
+*.img
+*.lz4
+*.cpio
+*.bin
+bootimg/
+base/
+out/
+initramfs/
+wifi_power
+tools/r1
+r1-macos
+work/ts-bin/
+work/dropbear-libs/
+work/skarnet-lib/
+work/wpa-libs/
+work/mark_slot
+work/mark_slot_fixed
+work/reboot_bootloader
+work/udhcpc_helper
+*.log
+dmesg-*.txt
+__pycache__/
+*.pyc
+.DS_Store
