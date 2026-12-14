@@ -14,7 +14,12 @@ the box you get:
   device's WiFi MAC randomizes per boot, so the tailnet IP is the one to use)
 - **Hardware watchdog** fed by init — kernel-level hangs self-recover without physical access
 - **Time sync** — one-shot NTP (two peers, bounded ≤12 s worst case) + RTC write-back before
-  tailscaled starts; every step non-fatal (in-tree as v4.4-dev; on-device verification pending)
+  tailscaled starts; every step non-fatal (on-device verified 2026-12-14, incl. RTC survival
+  across reboots)
+- **Service supervision** — dropbear (`-F -E`) and tailscaled run under restart wrappers; a
+  WiFi watchdog re-associates + re-DHCPs on link loss
+- **Persistent logging** — kernel-log tail (via `cat /dev/kmsg`; the busybox `read` builtin
+  fails on it) + service stderr into `/data/log`, 256 KB cap with rotation
 - **Wireless A/B self-flash** (`tools/ab_flash.py`) — write the *inactive* boot slot over the
   network, flip the `para` control-block priority, `reboot -f`. Proven in both directions on-device.
 
@@ -28,13 +33,14 @@ supported update path is:
 1. Write the image to the **inactive** boot slot (`blockdev --setrw` + `dd` + `sync`).
 2. **Read-back sha256 must match** — dd's exit status proves nothing here (page cache).
 3. Rewrite the 32-byte `para` control block (`BCAB` magic @ +0x800): target slot written
-   **fresh** — priority 15, tries 0, *successful=0* — the state LK's own `set_active` leaves
-   after a vendor flash; the other (running, known-good) slot is forced priority 14 +
-   successful. An unmarked high-priority slot still boots (proven on-device), so an image
-   that panics before init accumulates tries and LK falls back automatically after ~7 — the
-   safety net stays armed under every known bootloader model. Standard zlib CRC-32
-   (little-endian) recomputed over bytes[0:28]. Rationale + evidence:
-   [docs/research/ab-rollback-semantics.md](docs/research/ab-rollback-semantics.md).
+   **marked** — `0x9F` (priority 15, tries 1, successful) + state byte `0x00`; the other
+   (running, known-good) slot forced priority 14 + successful. Standard zlib CRC-32
+   (little-endian) recomputed over bytes[0:28]. The marked pattern activated in both wireless
+   directions; a hand-written *unmarked* target is skipped by the bootloader and zeroed at
+   boot (empirically corrected 2026-12-14 — the fresh-target strategy in
+   [docs/research/ab-rollback-semantics.md](docs/research/ab-rollback-semantics.md) carries a
+   correction banner; `set_active`-created unmarked slots are a separate case). Trade-off:
+   pre-init failures rely on the read-back gates + USB/fastboot floor, not auto-rollback.
 4. `reboot -f` — a plain `reboot` is silently swallowed on this device.
 
 The old slot stays an automatic fallback, and USB fastboot + your own stock dump is the recovery
@@ -85,8 +91,8 @@ Run the `work/` scripts from the repo root.
 ## Repo layout
 
 - `init/init.sh` — the entire boot sequence (console → watchdog → /data → RTC state →
-  mark_slot → WiFi → SSH → one-shot NTP + RTC write-back → tailscale); deployed as `/init.sh`
-  in the initramfs
+  mark_slot → WiFi → SSH supervised → one-shot NTP + RTC write-back → tailscaled supervised;
+  kernel-log + service logging into /data/log); deployed as `/init.sh` in the initramfs
 - `work/` — boot.img packing (`pack_boot.py`, `pack_r1distro.py`), cpio building, host-side
   helpers (console, file push), and the C helper sources
 - `tools/` — `ab_flash.py` (the flasher) + historical fastboot-era scripts
@@ -101,8 +107,8 @@ Run the `work/` scripts from the repo root.
 On-device verified: console, WiFi auto-join, SSH + PTY, tailscale node persistence across
 reboots, and wireless A/B self-flash in **both** directions. Known quirks (plain `reboot`
 swallowed, WiFi MAC randomization, active-slot write protection) are documented in FINDINGS.
-Time sync and the fresh-target flash marking are in-tree (v4.4-dev), pending the next
-on-device verification round.
+v4.4 (time sync, service supervision, persistent logging) is on-device verified
+(2026-12-14), including RTC survival across reboots.
 
 ## Companion repo
 

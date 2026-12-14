@@ -1,5 +1,18 @@
 # A/B boot-fallback semantics — Rabbit R1 (r1distro / ab_flash.py)
 
+> **EMPIRICAL CORRECTION (2026-12-14, FINDINGS session 7):** the recommendation below was
+> **falsified on hardware** the night it landed: with the target written fresh (`0x0F`), LK
+> skipped it, booted the marked lower-priority slot, and **zeroed the unmarked info byte at
+> boot** (`0x0F` -> `0x00`, promoting the booted slot `0x9E` -> `0x9F`). The working manual
+> strategy is a **marked target** (`0x9F`: prio 15, tries 1, successful=1) — activated in both
+> wireless directions. The S2/S6 "unmarked slots boot" evidence came from `set_active`-created
+> state (USB flow), which manual 32-byte writes don't replicate. Section 5's failure-mode
+> analysis still holds for `set_active`-created slots; for manual writes, marking the target
+> is mandatory. `tools/ab_flash.py` implements the corrected strategy. Separate finding:
+> `bootreason=kernel_panic` labels ANY forced restart (a clean `reboot -f` on a healthy
+> device shows it too) — it is not panic evidence.
+
+
 Research date: 2026-12-13. Method: strictly read-only inspection of the r1metal source tree,
 our tools, FINDINGS.md, the stock partition dump (`STOCK_BACKUP_DIR/dump/`), the
 stock getvar capture, and the compiled LK binaries. **No device contact, no source edits.**

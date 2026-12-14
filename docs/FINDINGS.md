@@ -81,6 +81,33 @@ skill `references/r1distro-build.md`.)
     - **Recovery floor unchanged:** r1metal on slot _a_ + stock backup; worst case = replug USB +
       `trig_flash.py`.
 
+## 2026-12-13/14 (sessions 6–7): research integrated; v4.4 on-device — and the fresh-target strategy falsified on hardware
+
+**Session 6 integrated two research reports (A/B rollback semantics, time-sync feasibility)
+and a published-source audit; session 7 shipped v4.4 — one-shot NTP + RTC write-back, service
+supervision (dropbear `-F -E` restart wrapper, tailscaled wrapper, WiFi watchdog), and
+persistent logging (`/data/log`: kmsg tail via `cat`, service stderr, 256 KB cap + rotation).
+Boot → networking complete: 8 s.**
+
+- **The fresh/unmarked target activation strategy recommended by the rollback research was
+  falsified on hardware** (first v4.4 attempt): LK skipped the unmarked prio-15 target
+  (`0x0F`), booted the marked lower-priority slot, and zeroed the unmarked info byte at boot
+  (`0x0F` → `0x00`, promoting the booted slot to `0x9F`). Corrected strategy: **marked target
+  `0x9F`** — activated in both wireless directions; `tools/ab_flash.py` updated and
+  `docs/research/ab-rollback-semantics.md` carries an empirical-correction banner. The
+  "unmarked slots boot" evidence came from `set_active`-created state (USB flow) that manual
+  32-byte writes do not replicate. Separately: `bootreason=kernel_panic` labels ANY forced
+  restart — it is not panic evidence.
+- **Time sync verified end-to-end**: the RTC written back at first NTP sync survived a reboot
+  (next boot's seeded clock within ~5 s of true), one-shot `ntpd -nq` stepped from the first
+  peer in ~7 s, `hwclock` == system after sync.
+- **busybox gotchas**: the `read` builtin fails (rc=1) on `/dev/kmsg`; `cat /dev/kmsg` streams
+  correctly (replays the ring from seq 0, then follows live) — used by the log tail. dropbear
+  logs to syslog by default (none runs in the initramfs) → `-E` is required for stderr capture.
+- **aw87xxx amplifier probe confirmed** on the fresh ring: chipid read OK, firmware-load path
+  entered, `i2c_probe: succeed` @ 0x58, codec controls created — the audio hardware path is
+  verified; remaining appliance work is userspace-only.
+
 ## 2026-12-13 (session 5): v4.3 running — wireless A/B self-flash PROVEN in BOTH directions
 
 **The R1 runs our distro v4.3, flashed entirely over WiFi/tailnet — no USB.** First

@@ -129,9 +129,11 @@ R1D=/data/r1distro
 # 6a. persistent storage (f2fs userdata). Without this nothing survives a reboot.
 mkdir -p /data
 if mount -t f2fs /dev/mmcblk0p45 /data 2>/dev/null; then
+    DATA_OK=1
     klog "/data mounted (f2fs userdata)"
     mkdir -p "$R1D/dropbear" /root/.ssh
 else
+    DATA_OK=0
     klog "WARNING: could not mount /data (mmcblk0p45) — running WITHOUT persistence"
 fi
 
@@ -148,6 +150,33 @@ klog "time: sysdate=$(date -u '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo unknown) 
 YEAR=$(date +%Y 2>/dev/null)
 if [ -z "$YEAR" ] || [ "$YEAR" -lt 2024 ]; then
     klog "WARNING: clock looks unset or stale (year ${YEAR:-?}) — 6f2 will try NTP once online"
+fi
+
+# 6a4. Persistent logging (v4.4): tail the kernel log + capture service stderr into
+# /data/log with size-capped rotation (256 KB per file, one .1 generation). Degrades
+# to /dev/null when /data is unavailable — boot never blocks on logging.
+if [ "$DATA_OK" = "1" ]; then
+    LOGDIR=/data/log
+    mkdir -p "$LOGDIR" 2>/dev/null && klog "log: /data/log ready (kmsg tail, service stderr, 256 KB cap)"
+fi
+DL=${LOGDIR:+$LOGDIR/dropbear.log}; DL=${DL:-/dev/null}
+TL=${LOGDIR:+$LOGDIR/tailscaled.log}; TL=${TL:-/dev/null}
+WL=${LOGDIR:+$LOGDIR/wifi.log}; WL=${WL:-/dev/null}
+if [ -n "$LOGDIR" ] && [ -d "$LOGDIR" ]; then
+    # kmsg tail: cat streams the ring (replays from seq 0 once, then follows live) —
+    # NB: the busybox `read` builtin FAILS (rc=1) on /dev/kmsg on this build; cat works.
+    # No early dmesg snapshot needed: the replay covers everything from ring start.
+    ( cat /dev/kmsg 2>/dev/null | while IFS= read -r line; do
+          case "$line" in *statsParse*|*wlanPktTxDone*) continue ;; esac
+          printf '%s\n' "$line" >> "${LOGDIR}/kmsg.log" 2>/dev/null || break
+      done ) &
+    ( while true; do sleep 300
+          for f in "${LOGDIR}"/*.log; do
+              [ -f "$f" ] || continue
+              sz=$(wc -c < "$f" 2>/dev/null || echo 0)
+              [ "$sz" -ge 262144 ] && mv -f "$f" "$f.1"
+          done
+      done ) &
 fi
 
 # 6a2. mark this boot's slot successful (r1metal's mark_booted). Without this LK falls
@@ -189,10 +218,15 @@ if [ -f "$R1D/rootpw" ]; then
         && klog "ssh: root password applied from /data/rootpw"
 fi
 
-# 6e. start SSH (dropbear daemonises; reachable once an interface has an address)
+# 6e. start SSH — SUPERVISED (v4.4): dropbear -F stays in the wrapper's foreground, so a
+# crash means an instant restart instead of dark-until-reboot. stderr -> /data/log when present.
 if [ -f "$BK" ]; then
-    /usr/sbin/dropbear -r "$BK" -p 22 >/dev/null 2>&1 &
-    klog "ssh: dropbear listening on :22"
+    ( while true; do
+          /usr/sbin/dropbear -F -E -r "$BK" -p 22 >>"$DL" 2>&1
+          klog "ssh: dropbear exited ($?) — restart in 5 s"
+          sleep 5
+      done ) &
+    klog "ssh: dropbear supervised on :22 (foreground, auto-restart)"
 else
     klog "WARNING: no SSH host key could be made — dropbear NOT started"
 fi
@@ -233,11 +267,28 @@ else
     klog "time: no IPv4 yet — skipping NTP (clock stays RTC-seeded)"
 fi
 
-# 6g. tailscaled autostart (v4.3): if deployed on /data, reconnect the tailnet node.
-# The node key persists in --state on /data, so this comes back online with no re-auth.
+# 6f3. WiFi watchdog (v4.4): with a saved config present, re-check association every 60 s
+# and heal the link (supplicant restart + DHCP) instead of waiting for a reboot.
+if [ -f "$R1D/wifi.conf" ]; then
+    ( while true; do sleep 60
+          /sbin/wpa_cli -p /var/run/wpa_supplicant status 2>/dev/null | grep -q 'wpa_state=COMPLETED' && continue
+          klog "wifi: association lost — restarting supplicant + DHCP"
+          kill $(pidof wpa_supplicant) 2>/dev/null
+          /sbin/wpa_supplicant -B -Dnl80211 -iwlan0 -c"$R1D/wifi.conf" >>"$WL" 2>&1
+          sleep 8
+          /sbin/udhcpc -i wlan0 -s /sbin/udhcpc_helper -q -n -t 5 >/dev/null 2>&1
+      done ) &
+fi
+
+# 6g. tailscaled autostart — SUPERVISED (v4.3->v4.4): the node key persists in --state on
+# /data (no re-auth); the restart wrapper (10 s backoff) heals a tailscaled crash by itself.
 if [ -x /data/tailscale/tailscaled ]; then
-    /data/tailscale/tailscaled --state=/data/tailscale/tailscaled.state >/dev/null 2>&1 &
-    klog "tailscale: tailscaled starting (state on /data)"
+    ( while true; do
+          /data/tailscale/tailscaled --state=/data/tailscale/tailscaled.state >>"$TL" 2>&1
+          klog "tailscale: tailscaled exited ($?) — restart in 10 s"
+          sleep 10
+      done ) &
+    klog "tailscale: tailscaled supervised (state on /data)"
 else
     klog "tailscale: /data/tailscale/tailscaled not found — skipping autostart"
 fi
