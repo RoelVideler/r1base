@@ -81,6 +81,30 @@ skill `references/r1distro-build.md`.)
     - **Recovery floor unchanged:** r1metal on slot _a_ + stock backup; worst case = replug USB +
       `trig_flash.py`.
 
+## 2026-12-14 (session 8): hardware proper-use audit — what the platform can actually do
+
+**Full report: [docs/research/hardware-proper-use-audit.md](docs/research/hardware-proper-use-audit.md).**
+Key verdicts, all from live-device probes + the authoritative kernel config:
+
+- **Audio: the platform is complete in-kernel** — card 0 with 34 PCM streams, MT6357 AFE +
+  AW87xxx amp verified loaded. The SoC is deliberately DSP-less (no tunnel/voice wakeup), so
+  driving ALSA directly from userspace is the proper path, not a shortcut; exact mixer init
+  sequences are documented for reuse.
+- **Display: fbdev is the platform's interface** — `CONFIG_DRM` was dropped together with the
+  GPU (closed userspace only); fb0 triple-page + zero-copy page-flip is live, and the kernel
+  console already paints onto the panel.
+- **GPU: correctly skipped** — stock is an opaque single-ioctl vendor DDK + closed bionic UM;
+  measured software-render cost ~25% of one little core / ~3 mW. Mainline MT676x port with
+  working GE8320 + Mesa Vulkan exists as of Nov 2026 (single maintainer) — watch item only.
+- **Live hidden gems**: hardware H.264 enc+dec + JPEG encoder (`/dev/Vcodec`, `/proc/mtk_jpeg`,
+  register sequences reverse-engineered from stock libs without vendor code), camera ISP +
+  swivel-motor sysfs, sensor hub (accel/gyro), battery gauge via power_supply, ION + ~329 MB CMA.
+- **Input complete**: touch (CST328), hall wheel, dual KEY_POWER — with PTT semantics
+  documented (hold ≥382 ms, record-from-press-down).
+- **r1metal is GPLv2**: its codec suite and sound-policy crates are reusable under GPL.
+- **Zero kernel changes are needed for an appliance** — every capability above is userspace on
+  the verified base.
+
 ## 2026-12-13/14 (sessions 6–7): research integrated; v4.4 on-device — and the fresh-target strategy falsified on hardware
 
 **Session 6 integrated two research reports (A/B rollback semantics, time-sync feasibility)

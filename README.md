@@ -99,6 +99,8 @@ Run the `work/` scripts from the repo root.
 - `docs/FINDINGS.md` — the full engineering log: bring-up, boot-loop forensics, the eMMC
   write-protection discovery, control-block reverse engineering, and session history
 - `docs/research/` — deep-dive reports: **A/B boot-fallback semantics** (LK slot-selection
+- `docs/research/hardware-proper-use-audit.md` — what the platform can
+  actually do (audio/display/GPU/codecs/input verdicts, measured costs)
   reconstruction + the safe marking strategy) and **time-sync feasibility** (busybox NTP/RTC
   audit with a verified one-shot strategy)
 
