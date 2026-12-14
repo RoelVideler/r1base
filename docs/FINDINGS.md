@@ -103,7 +103,7 @@ Key verdicts, all from live-device probes + the authoritative kernel config:
   documented (hold ≥382 ms, record-from-press-down).
 - **r1metal is GPL-2.0-or-later** (matching this repo's license): its codec suite and
   sound-policy crates are reusable under GPL, with the attribution obligations listed in its
-  `docs/credits.md`. An ingredient catalog for r1walkie reuse accompanies the research.
+  `docs/credits.md`. Ingredient catalog: [docs/research/r1metal-reuse-map.md](docs/research/r1metal-reuse-map.md).
 - **Zero kernel changes are needed for an appliance** — every capability above is userspace on
   the verified base.
 

@@ -100,8 +100,9 @@ Run the `work/` scripts from the repo root.
   write-protection discovery, control-block reverse engineering, and session history
 - `docs/research/` — deep-dive reports: **A/B boot-fallback semantics** (LK slot-selection
   reconstruction + the safe marking strategy), **time-sync feasibility** (busybox NTP/RTC
-  audit with a verified one-shot strategy), and **hardware proper-use audit** (audio/display/
-  GPU/codecs/input verdicts with measured costs)
+  audit with a verified one-shot strategy), **hardware proper-use audit** (audio/display/GPU/
+  codecs/input verdicts with measured costs), and the **r1metal reuse map** (29-ingredient
+  catalog with LIFT/PORT/REF/SKIP verdicts for building r1walkie)
 
 ## Verified status
 
