@@ -101,7 +101,9 @@ Key verdicts, all from live-device probes + the authoritative kernel config:
   swivel-motor sysfs, sensor hub (accel/gyro), battery gauge via power_supply, ION + ~329 MB CMA.
 - **Input complete**: touch (CST328), hall wheel, dual KEY_POWER — with PTT semantics
   documented (hold ≥382 ms, record-from-press-down).
-- **r1metal is GPLv2**: its codec suite and sound-policy crates are reusable under GPL.
+- **r1metal is GPL-2.0-or-later** (matching this repo's license): its codec suite and
+  sound-policy crates are reusable under GPL, with the attribution obligations listed in its
+  `docs/credits.md`. An ingredient catalog for r1walkie reuse accompanies the research.
 - **Zero kernel changes are needed for an appliance** — every capability above is userspace on
   the verified base.
 

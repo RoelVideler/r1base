@@ -95,7 +95,7 @@ All three consume the *same* kernel platform — there is no hidden "proper audi
 being bypassed, because the SoC's audio is deliberately DSP-less. **Recommendation: A or B**,
 with r1metal's sequences as the spec. Their GPL sound-policy crates (`card.rs`, `call.rs`,
 `echo.rs`, `resample.rs`, `pace.rs`, and the whole `jitter/` network-jitter subsystem) are a
-complete walkie-talkie audio design we're legally free to study or reuse (GPLv2 — see §License).
+complete walkie-talkie audio design we're legally free to study or reuse (GPL-2.0-or-later — see §License).
 
 ---
 
@@ -228,13 +228,18 @@ complete walkie-talkie audio design we're legally free to study or reuse (GPLv2 
 
 ## 7. License note (reuse legality)
 
-- **r1metal is GPLv2.** Everything referenced above — funcore's codec suite (opus, aac, h264,
-  vp8, vp9, jpeg, mp4, zstd, qr), the sound-policy crates (`card`, `call`, `echo`, `resample`,
-  `pace`, `level`, `record`, `volume`, `jitter/`), the evdev decoder, `fb.rs` — is reusable as
-  code or design under GPLv2.
-- r1walkie is currently GPL-2.0-or-later: material combined from GPLv2-**only** sources stays
-  v2-only for that portion (or the r1metal author would need to agree to "or later"). Hygiene
-  note, not a blocker — and the Rabbit kernel tree itself is GPL-published.
+- **r1metal declares `GPL-2.0-or-later`** (workspace `Cargo.toml`; the LICENSE text carries the
+  "any later version" paragraph) — **exactly r1walkie's license**, so combining creates no
+  relicensing friction. (Earlier notes in this session said "GPLv2" — corrected here, in
+  FINDINGS and on the board.) `docs/credits.md` carries per-crate attribution obligations:
+  Material Symbols icons (Apache-2.0), Spleen fonts (BSD-2-Clause), f2fs layout arithmetic from
+  GPL-2.0 f2fs-tools, AAC per ISO/IEC 14496-3/13818-7 — reproduce the relevant lines in
+  r1walkie's NOTICE for anything lifted.
+- Everything referenced above — funcore's codec suite (opus, aac, h264, vp8, vp9, jpeg, mp4,
+  zstd, qr), the sound-policy crates (`card`, `call`, `echo`, `resample`, `pace`, `level`,
+  `record`, `volume`, `jitter/`), the evdev decoder, `fb.rs` — is reusable as code or design
+  under GPL-2.0-or-later. A full ingredient catalog for r1walkie reuse (`r1metal-reuse-map`) accompanies this research.
+- The Rabbit kernel tree itself is GPL-published (source available under the mod project).
 
 ## 8. Recommendations for the appliance track (walkie-talkie)
 
