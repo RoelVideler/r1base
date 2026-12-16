@@ -106,8 +106,10 @@ skill `references/r1distro-build.md`.)
   config-file search that matched nothing and was wrong. The appliance-protection
   conclusion is unchanged (a hang can't reboot the box) because init feeds the
   watchdog regardless of appliance state.
-- **Not yet on device**: needs an image rebuild (`work/pack_r1distro.py`) + a
-  flash to verify on the panel. Version marker bumped to v4.5.
+- **Image built, not yet on device**: `bootimg/r1distro-v4.5-boot.img`
+  (17,295,360 B, sha256 `cb9f9466020f5197d28c8d596e13b069cd81500b8b61469e8fe79d9d66094175`;
+  cpio 561 entries, ramdisk lz4 8,393,164 B, kernel/dtb/cmdline byte-identical to the
+  r1metal base). Flash + on-panel verify pending. Version marker bumped to v4.5.
 
 ## 2026-12-16 (session 9): appliance plan — Rust decided; daemon lives on /data + boot-failure protection
 
