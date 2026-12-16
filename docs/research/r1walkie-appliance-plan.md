@@ -56,12 +56,17 @@ kernel-level fact and unaffected by the appliance.
 
 ## 4. Kernel-level protection (already built and proven)
 
-- **LK retry cap** — after ~7 failed boots LK marks the slot unbootable (`set_not_boot_mode`) and
-  boots the other slot (r1metal `boot.md:82`; fastboot getvars `slot-retry-count:a/b`,
-  `slot-unbootable:a/b`).
-- **Safe marking rule** (A/B rollback research) — never pre-mark `successful=1` on an unverified
-  target: pre-marking suppresses the automatic fallback (recovery = USB only). Our flow marks
-  *after* first successful boot (init.sh 6a2 `mark_slot`).
+- **LK retry cap** — after ~7 failed boots LK marks the slot unbootable (`set_not_boot_mode`)
+  and boots the other slot (r1metal `boot.md:82`; fastboot getvars `slot-retry-count:a/b`,
+  `slot-unbootable:a/b`). Caveat: **not guaranteed for a marked target** — under the
+  marked=trusted model LK always activates it (next bullet).
+- **Marking (empirically corrected 2026-12-14)** — a fresh *unmarked* prio-15 target is SKIPPED
+  by LK on this device (empirically falsified: LK booted the marked lower-priority slot and
+  zeroed the unmarked info byte), so `ab_flash.py` writes the target **marked** (`0x9F`: prio 15,
+  successful) and demotes the other slot to prio 14 — the pattern proven in both wireless
+  activations, then maintained per boot by init's 6a2 `mark_slot`. Trade-off (tool docstring): a
+  kernel failing **pre-init** gets no guaranteed auto-rollback — mitigated by the read-back sha
+  gates, the unchanged pre-init surface, and the USB/fastboot floor.
 - **Floor** — USB fastboot + hash-verified stock `boot_a/dtbo_a/dtbo_b.bin` dumps + the known-good
   slot.
 
@@ -91,8 +96,8 @@ kernel-level fact and unaffected by the appliance.
 | Appliance crash-loop | auto-disable sentinel after cap | SSH in, investigate, remove sentinel |
 | Appliance hang | init keeps feeding the HW watchdog → box stays up, base healthy | SSH kill; sentinel skips it next boot |
 | Bad appliance update | health gate fails → sentinel persists | device reboots base-only; SSH fixes it |
-| Bad kernel flash | LK retry cap (~7) → other slot boots | automatic; or USB fastboot + known-good slot |
-| Bad kernel flash, target pre-marked (anti-pattern) | bootloop, **no** auto-fallback | USB fastboot (RESTART2 needs a living kernel) |
+| Bad kernel flash (fails post-init) | system mostly reacts; LK retry cap may kick in (~7 → other slot; **not guaranteed for marked targets**) | fix over SSH; USB fastboot floor |
+| Bad kernel flash (fails pre-init) | bootloop — the marked target keeps being selected (marked=trusted model) | USB fastboot + stock dumps (the floor; RESTART2 needs a living kernel) |
 | `/data` corruption | `DATA_OK=0` → appliance, host keys, tailscale state gone | base still boots; /data reproducible from backups |
 | Both slots bad | device unbootable | USB fastboot + stock dumps (the floor) |
 

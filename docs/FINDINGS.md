@@ -1,6 +1,6 @@
 # Rabbit R1 — Project Findings & State
 
-_Updated 2026-12-13 (session 5: **v4.3 running; wireless A/B self-flash PROVEN in BOTH directions (the eMMC WP tracks the active slot symmetrically) — write the inactive slot + flip the `para` priority + `reboot -f`. The session-4 "dd-to-active-slot" claim is corrected: the eMMC hardware-write-protects the active boot slot.**)_
+_Updated 2026-12-16 (session 11: **v4.5 FLASHED + verified — wireless flash v4.4@b → v4.5@a (poll-1 recovery, every sha/CRC gate green, old slot-a backed up on /data); startup screen live on the panel: kmsg shows the PWM driver driving the backlight on and "splash: startup screen up". Marking docs corrected: ab_flash marks the target 0x9F — the session-7 empirical correction supersedes the research's never-pre-mark recommendation.**)_
 
 **Project goal (user-stated, 2026-12-13):** the R1 becomes a **walkie-talkie terminal for Hermes Agent** —
 voice I/O (mic / speaker / button / LED / screen) on the device; the brain (STT/TTS/LLM) stays on the Mac
@@ -12,7 +12,7 @@ _Device: Rabbit R1, serial `YOUR_R1_SERIAL`, MT6765 (8× Cortex-A53, ~4 GB RAM).
 
 ## TL;DR
 
-**Our distro (now v4.3) is networked, on the tailnet, and wirelessly re-flashable — the R1 needs no USB
+**Our distro (now v4.5) is networked, on the tailnet, and wirelessly re-flashable — the R1 needs no USB
 cable for day-to-day work *or* firmware updates.** It boots, auto-joins WiFi from `/data/r1distro/wifi.conf`,
 takes a DHCP lease via the static `udhcpc_helper`, serves **dropbear on `0.0.0.0:22`** (interactive PTY
 shells work — devpts baked in), and **tailscaled autostarts + keeps it on the tailnet as `r1` @
@@ -20,24 +20,29 @@ R1_TAILNET_IP** (state on `/data`). Kernel is still **4.19.191-r1metal**. **Wire
 via an A/B slot-switch, not an in-place write:** the eMMC hardware-write-protects the *active* boot slot
 (dd to it is silently rejected), so the working loop is **write the INACTIVE slot → flip the `para`
 control-block priority → `reboot -f`** (tool: `tools/ab_flash.py`). Proven 2026-12-13 in BOTH directions (v4.2@b→v4.3@a by hand, then
-v4.3@a→v4.3@b via `ab_flash.py`), no USB. See session 5 below.
-Filesystem is **F2FS** (no ext4 in the kernel).
+v4.3@a→v4.3@b via `ab_flash.py`; third wireless flash 2026-12-16: v4.4@b→v4.5@a), no USB. See session 5 below.
+Filesystem is **F2FS** (no ext4 in the kernel). **v4.5 adds a startup screen**: the panel shows boot status
+(title, version, storage/ssh/wifi/tailnet slots) via the static `splash` helper — failure-safe by design,
+verified on device 2026-12-16 (backlight confirmed on by the PWM driver in kmsg).
 
-## Current verified state (v4.3, 2026-12-13)
+## Current verified state (v4.5, 2026-12-16)
 
 | Item | State |
 |---|---|
-| Firmware | kernel `4.19.191-r1metal` build #754 (clang 23.1.3); **both slots = our distro v4.3** — active alternates per A/B flash (currently _b_) |
+| Firmware | kernel `4.19.191-r1metal` build #754 (clang 23.1.3); **slot _a_ = v4.5 (active), slot _b_ = v4.4 (fallback)** — active alternates per A/B flash |
 | Bootloader | unlocked (`verifiedbootstate=orange`) |
-| Slots | **both = v4.3**; active _b_ (prio 15) / fallback _a_ (prio 14), alternates each flash — read `androidboot.slot_suffix` from `/proc/cmdline` for the live one. Both marked successful; r1metal formerly on _a_ overwritten (user-authorized) |
-| Boot | v4.2 boots straight to network: auto-WiFi + SSH at boot, no USB needed |
-| Console | live CDC-ACM gadget, **`/dev/cu.usbmodemr1_distro_v21`**; root shell `uid=0` (recovery-only now) |
-| SSH | **dropbear on `0.0.0.0:22`**; ed25519 host key persists on `/data`; 4 keys baked; **interactive shells work** (devpts mounted at runtime — bake into v4.3) |
-| Tailscale | **on tailnet as `r1` @ R1_TAILNET_IP** (tailscale0 /32); tailscaled 1.104.7 from `/data/tailscale/`, state on `/data` (survives reboot; autostart pending v4.3) |
-| Storage | `/data` = `mmcblk0p45` **f2fs rw** (~106 G free); holds wifi.conf, tailscale state+binaries, boot_b backup |
+| Slots | active _a_ (prio 15, marked) / fallback _b_ v4.4 (prio 14) — read `androidboot.slot_suffix` from `/proc/cmdline` for the live one. Slot-a pre-flash contents backed up on `/data` (session 11) |
+| Boot | v4.5 boots straight to network: auto-WiFi + SSH at boot, no USB needed; **startup screen on the panel from t≈0.75 s** |
+| Display | **startup screen live (v4.5)** — static `splash` helper draws fb0 (480x640, Spleen 12x24 PSF2) + backlight on (PWM driver confirms in kmsg); status slots update at the 6a/6e/6f/6g decisions; `splash off` reserved for the appliance handoff |
+| Console | live CDC-ACM gadget; root shell `uid=0` (recovery-only now) |
+| SSH | **dropbear on `0.0.0.0:22`**; ed25519 host key persists on `/data`; 4 keys baked; interactive shells work (devpts baked in) |
+| Tailscale | **on tailnet as `r1` @ R1_TAILNET_IP** (tailscale0 /32); tailscaled 1.104.7 from `/data/tailscale/`, state on `/data`; supervised autostart |
+| Time | RTC-seeded at boot + one-shot NTP (6f2) + `hwclock -w` write-back — verified since v4.4; RTC survives reboots |
+| Logging | `/data/log`: kmsg tail + service stderr, 256 KB rotation — verified since v4.4 |
+| Storage | `/data` = `mmcblk0p45` **f2fs rw** (~106 G free); holds wifi.conf, tailscale state+binaries, boot backups |
 | WiFi | **auto-joins "YOUR_SSID" at boot** (from `/data/r1distro/wifi.conf`, PSK hashed); `udhcpc_helper` sets IP. **MAC randomizes per boot** → tailnet IP is the stable address |
-| Self-flash | **proven via A/B switch**: the eMMC WP-locks the *active* slot (dd silently rejected); the *inactive* slot + `para` are writable. Write inactive → flip `para` priority (CRC-verified) → `reboot -f`. Tool `tools/ab_flash.py` |
-| Recovery floor | stock `boot_a/dtbo_a/dtbo_b.bin` in `STOCK_BACKUP_DIR/dump/` (hash-verified) + USB fastboot; the other slot is always an automatic fallback |
+| Self-flash | **proven via A/B switch** (latest: v4.4@b → v4.5@a, 2026-12-16, poll-1 recovery): write inactive → flip `para` priority (CRC-verified; target marked `0x9F` per the session-7 correction) → `reboot -f`. Tool `tools/ab_flash.py` |
+| Recovery floor | stock `boot_a/dtbo_a/dtbo_b.bin` in `STOCK_BACKUP_DIR/dump/` (hash-verified) + USB fastboot; the other slot (v4.4) is the on-device fallback |
 
 ## 2026-12-12 (sessions 3–4): v4.2 networked boot → Tailscale tailnet → self-flash proven
 
@@ -80,6 +85,30 @@ skill `references/r1distro-build.md`.)
       gates the reboot, auto-restore on mismatch.
     - **Recovery floor unchanged:** r1metal on slot _a_ + stock backup; worst case = replug USB +
       `trig_flash.py`.
+
+## 2026-12-16 (session 11): v4.5 FLASHED — startup screen verified on device; marking docs corrected
+
+- **Wireless flash v4.4@b → v4.5@a** (`tools/ab_flash.py --backup --yes`): every gate green —
+  staged sha, slot-a backup (`/data/r1distro/backups/mmcblk0p22.20261216T225711.img`, sha256
+  `c6c3cea58254169f8a4ca189898c319c20763ab73a8c18ced57343519a2d051c`), write + read-back sha
+  (`cb9f9466…4175`), para switch + read-back, `reboot -f`. **Device back on poll 1: slot=a,
+  v4.5, tailscale up.** Pre-flash boot reason was `PowerKey` (user-initiated; no panic).
+- **Startup screen verified on device** (fresh ring, checked within minutes per the session-6
+  rule): kmsg shows the backlight sysfs write reaching the PWM driver —
+  `disp_pwm_set_backlight_cmdq: level_1024 = 1023 … backlight is on (1023)` — and
+  `[init] splash: startup screen up (/dev/fb0, spleen-12x24)` at t≈0.75 s. fb draw + font load
+  + pan all succeeded; services healthy (wifi COMPLETED, ssh up, tailnet up, log rotation live).
+  The panel *content* itself is user-eyeball verification — everything machine-checkable passed.
+- **Marking-docs correction** (appliance plan §4 + failure matrix, corrected in place): the plan
+  had repeated the ab-rollback research's "never pre-mark successful=1" recommendation, but
+  session 7 empirically falsified fresh-target marking (LK skips an unmarked prio-15 target and
+  zeroes its info byte), so `ab_flash.py` marks the target `0x9F` — the pattern proven in both
+  wireless activations. Trade-off (tool docstring): a PRE-INIT kernel failure gets no guaranteed
+  auto-rollback under the marked=trusted model — mitigated by the read-back sha gates, the
+  unchanged pre-init surface, and the USB/fastboot floor. Session 9's "post-boot marking covers
+  kernel flashes" line is superseded by this entry.
+- Docs updated: header/TL;DR/current-state → v4.5 (the state table had been stale at v4.3 since
+  session 5); public README version line; appliance-plan §4 + matrix.
 
 ## 2026-12-16 (session 10): startup screen on the base — v4.5 (splash helper)
 
@@ -536,7 +565,8 @@ busybox lacks a `crc32` applet — mark_slot computes it in C.
       interactive SSH (PTY) + tailscale autostart. **Done 2026-12-13 — the R1 runs disconnected from the
       Studio.**
 - [ ] Note: **wlan0 MAC varies per boot** — use the tailnet 100.x address, not the LAN IP.
-- [ ] **Flash v4.5** (splash startup screen) once the next image is built — verify on panel.
+- [x] **Flash v4.5** — done 2026-12-16: slot _a_, poll-1 recovery; splash + backlight verified
+      in kmsg (panel content: user eyeballs).
 - [ ] **r1walkie appliance v1**: scaffold the Rust daemon per `docs/research/r1walkie-appliance-plan.md`
       (Rust decided 2026-12-16; /data placement, sentinel-gated supervision).
 - [ ] Then: F2FS rootfs proper, local AI client → oMLX + Hermes gateway over the tailnet.
