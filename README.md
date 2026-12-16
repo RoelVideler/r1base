@@ -101,8 +101,9 @@ Run the `work/` scripts from the repo root.
 - `docs/research/` — deep-dive reports: **A/B boot-fallback semantics** (LK slot-selection
   reconstruction + the safe marking strategy), **time-sync feasibility** (busybox NTP/RTC
   audit with a verified one-shot strategy), **hardware proper-use audit** (audio/display/GPU/
-  codecs/input verdicts with measured costs), and the **r1metal reuse map** (29-ingredient
-  catalog with LIFT/PORT/REF/SKIP verdicts for building r1walkie)
+  codecs/input verdicts with measured costs), the **r1metal reuse map** (29-ingredient
+  catalog with LIFT/PORT/REF/SKIP verdicts), and the **appliance plan** (Rust daemon on
+  /data, boot-failure protection)
 
 ## Verified status
 

@@ -133,10 +133,7 @@ already solved by our base or irrelevant to the appliance.
 - **REF:** `domain/calls` PTT machine, `media/` video glue (b8), all docs as hardware/UX spec.
 - **SKIP:** signal/openai/product domains, WiFi/WireGuard/NAT stacks (base already solves them).
 
-**Decision point for the user:** v1 appliance daemon in **Rust** (lifts ingredients 2/3/15/18
-verbatim via docker-musl builds — saves weeks of reimplementation) vs **C** (zero new toolchain,
-everything hand-ported from their asserted ioctls and documented sequences). Recommendation:
-Rust for the audio+UI daemon; C stays fine for glue scripts.
+**Decided 2026-12-16: Rust.** The v1 appliance daemon will be Rust (static `aarch64-unknown-linux-musl`, ephemeral docker build): it lifts ingredients 2/3/15/18 verbatim instead of hand-porting ~18k LOC of codec + audio policy, and the /data placement (appliance plan) removes binary-size pressure entirely. C stays fine for glue scripts.
 
 ## Confidence notes
 

@@ -81,6 +81,24 @@ skill `references/r1distro-build.md`.)
     - **Recovery floor unchanged:** r1metal on slot _a_ + stock backup; worst case = replug USB +
       `trig_flash.py`.
 
+## 2026-12-16 (session 9): appliance plan — Rust decided; daemon lives on /data + boot-failure protection
+
+- **Decision: Rust** for the v1 appliance daemon (static `aarch64-unknown-linux-musl`, ephemeral
+  docker build) — lifts r1metal's opus / sound-policy / input modules verbatim (reuse map §v1 set)
+  instead of hand-porting ~18k LOC.
+- **Placement: /data**, not the ramdisk — appliance updates become scp + service restart (no A/B
+  cycle); base (boot image) and appliance evolve independently; /data survives boot flashes.
+  Boot integration = init.sh stage 6h (after tailscale 6g), gated on DATA_OK + absent DISABLED
+  sentinel, supervised like 6e/6g.
+- **Boot-failure protection** (plan: `docs/research/r1walkie-appliance-plan.md`): a userspace appliance
+  cannot bootloop the device (it starts late; and our 4.19 config has NO hardware watchdog, so a
+  hang can't even trigger a reboot); crash-loop auto-disable via a start-marker sentinel that
+  survives hard reboots; safe-update protocol (sentinel before swap, health gate clears it);
+  kernel layer already covered by LK retry cap (~7 attempts → unbootable → other slot) + post-boot
+  slot marking (6a2); software fastboot entry (RESTART2 "bootloader", ~9 s, no user action) means
+  a button is never required to reach fastboot. Only physical button: KEY_POWER (PTT, dual-reported);
+  optional spike: hold-button safe-mode boot (early evdev availability unverified).
+
 ## 2026-12-14 (session 8): hardware proper-use audit — what the platform can actually do
 
 **Full report: [docs/research/hardware-proper-use-audit.md](docs/research/hardware-proper-use-audit.md).**
@@ -408,6 +426,12 @@ busybox lacks a `crc32` applet — mark_slot computes it in C.
 - Adding open-source static/dynamic binaries to our own image is fine (the "don't install system-wide"
   rule is about the Mac, not our distro).
 
+- 2026-12-16: v1 appliance daemon = **Rust** (static musl, ephemeral docker); binary
+  lives on **/data** (scp-updatable, survives boot flashes), started by init stage 6h
+  under a sentinel-gated supervised wrapper. Boot-failure protection: userspace
+  appliance cannot bootloop; LK retry cap + post-boot marking cover kernel flashes;
+  RESTART2 "bootloader" = buttonless software fastboot. Plan: `docs/research/r1walkie-appliance-plan.md`.
+
 ## Tooling
 
 - **`tools/trig_flash.py`** — the working flasher: RESTART2 trigger → fastboot poll → `flash boot_b`
@@ -478,6 +502,8 @@ busybox lacks a `crc32` applet — mark_slot computes it in C.
       interactive SSH (PTY) + tailscale autostart. **Done 2026-12-13 — the R1 runs disconnected from the
       Studio.**
 - [ ] Note: **wlan0 MAC varies per boot** — use the tailnet 100.x address, not the LAN IP.
+- [ ] **r1walkie appliance v1**: scaffold the Rust daemon per `docs/research/r1walkie-appliance-plan.md`
+      (Rust decided 2026-12-16; /data placement, sentinel-gated supervision).
 - [ ] Then: F2FS rootfs proper, local AI client → oMLX + Hermes gateway over the tailnet.
 - [ ] Power/battery discipline — r1metal's docs (`power.md`, `sleep.md`) carry the numbers.
 - [ ] Keep a known-good slot before any experimental flash (A/B safety net).
