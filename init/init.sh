@@ -20,7 +20,7 @@ export HOME=/root
 klog() { echo "[init] $*" > /dev/kmsg 2>/dev/null; }
 
 # distro version marker — queryable over SSH: cat /etc/r1distro-version
-echo "v4.4" > /etc/r1distro-version 2>/dev/null
+echo "v4.5" > /etc/r1distro-version 2>/dev/null
 
 # ---- 1. minimal pseudo-filesystems -------------------------------------------------
 mount -t proc   proc   /proc          2>/dev/null
@@ -49,6 +49,34 @@ if [ -n "$MDEV" ]; then
 else
     klog "WARNING: no mdev applet"
 fi
+
+# ---- 2b. startup screen (v4.5): panel boot status via the splash helper ------
+# One-shot renderer (draws + exits; state in /tmp/splash.state). Never blocks
+# or fails the boot: any error is logged to kmsg and the screen stays dark.
+# Later stages report via splash_slot N "text":
+#   0=storage  1=ssh  2=wifi  3=tailnet
+SPLASH=""
+if [ ! -e /dev/fb0 ] && [ -e /sys/class/graphics/fb0/dev ]; then
+    # mdev normally creates this node; fall back to mknod (sysfs dev is "major:minor")
+    set -- $(cat /sys/class/graphics/fb0/dev 2>/dev/null)
+    [ $# -eq 2 ] && mknod -m 666 /dev/fb0 c "$1" "$2" 2>/dev/null
+fi
+i=0
+while [ ! -e /dev/fb0 ] && [ $i -lt 16 ]; do
+    [ -n "$MDEV" ] && "$MDEV" -s 2>/dev/null
+    sleep 0.25; i=$((i + 1))
+done
+if [ -x /sbin/splash ] && [ -e /dev/fb0 ]; then
+    if /sbin/splash boot "$(cat /etc/r1distro-version 2>/dev/null)" 2>/tmp/splash.err; then
+        SPLASH=1
+        klog "splash: startup screen up (/dev/fb0, spleen-12x24)"
+    else
+        klog "WARNING: splash failed: $(cat /tmp/splash.err 2>/dev/null)"
+    fi
+else
+    klog "splash: no /dev/fb0 or no /sbin/splash — booting without startup screen"
+fi
+splash_slot() { [ -n "$SPLASH" ] && /sbin/splash slot "$@" 2>/dev/null; }
 
 klog "init v2 up: $(cat /proc/version 2>/dev/null | cut -c1-60)"
 
@@ -136,6 +164,7 @@ else
     DATA_OK=0
     klog "WARNING: could not mount /data (mmcblk0p45) — running WITHOUT persistence"
 fi
+splash_slot 0 "$([ "$DATA_OK" = 1 ] && echo 'storage: /data ok' || echo 'storage: /data MISSING')"
 
 # 6a3. Time state (v4.4): the kernel already seeded the clock from rtc0 (CONFIG_RTC_HCTOSYS,
 # MT6397 PMIC RTC). Log what we got so boot skew is visible in kmsg even if NTP never runs;
@@ -227,8 +256,10 @@ if [ -f "$BK" ]; then
           sleep 5
       done ) &
     klog "ssh: dropbear supervised on :22 (foreground, auto-restart)"
+    splash_slot 1 "ssh: up on :22"
 else
     klog "WARNING: no SSH host key could be made — dropbear NOT started"
+    splash_slot 1 "ssh: NO host key"
 fi
 
 # 6f. auto-connect WiFi when wifi-join has saved a config
@@ -243,9 +274,16 @@ if [ -f "$R1D/wifi.conf" ]; then
     done
     /sbin/udhcpc -i wlan0 -s /sbin/udhcpc_helper -q -n -t 5 >/dev/null 2>&1
     WIP=$(/sbin/ip addr show wlan0 2>/dev/null | awk '/inet /{sub("/.*", "", $2); print $2; exit}')
-    if [ -n "$WIP" ]; then klog "wifi: auto-connected, IPv4 $WIP"; else klog "wifi: auto-connect failed — run wifi-join on the console"; fi
+    if [ -n "$WIP" ]; then
+        klog "wifi: auto-connected, IPv4 $WIP"
+        splash_slot 2 "wifi: connected"
+    else
+        klog "wifi: auto-connect failed — run wifi-join on the console"
+        splash_slot 2 "wifi: NO link"
+    fi
 else
     klog "wifi: no saved config — run 'wifi-join' on the console to get online"
+    splash_slot 2 "wifi: not configured"
 fi
 
 # 6f2. One-shot NTP step (v4.4) — runs BEFORE tailscaled (6g) so the tailnet node
@@ -289,8 +327,10 @@ if [ -x /data/tailscale/tailscaled ]; then
           sleep 10
       done ) &
     klog "tailscale: tailscaled supervised (state on /data)"
+    splash_slot 3 "tailnet: starting"
 else
     klog "tailscale: /data/tailscale/tailscaled not found — skipping autostart"
+    splash_slot 3 "tailnet: not installed"
 fi
 
 klog "networking stage complete"

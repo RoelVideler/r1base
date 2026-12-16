@@ -29,9 +29,11 @@ The boot chain is LK → kernel → initramfs → services. The appliance is the
 and its failure domain is one process:
 
 - **Crash** → the wrapper restarts it (capped — §3). Kernel, WiFi, SSH, tailscale unaffected.
-- **Hang** → our 4.19 config has **no hardware watchdog** (zero WATCHDOG/WDT matches), so a hung
-  appliance cannot even trigger a device reboot. Recovery = SSH kill, or the sentinel skips it on
-  the next boot.
+- **Hang** → the bootloader leaves the **hardware watchdog armed** and init.sh feeds it every 5 s
+  (stage 3) — and init stays alive no matter what the appliance does (the supervised wrappers are
+  its children). So a hung appliance **cannot** trigger a reboot: the box stays up, SSH works.
+  Recovery = SSH kill, or the sentinel skips it on the next boot. Only an init/kernel-level hang
+  trips the watchdog → reboot → LK retry cap (§4).
 - **Bad update** → the safe-update protocol (§3) keeps the device bootable to SSH no matter what.
 
 Bootloops on this hardware live at the kernel/LK layer — i.e. bad kernel flashes — which is
@@ -87,7 +89,7 @@ kernel-level fact and unaffected by the appliance.
 |---|---|---|
 | Appliance crash | wrapper restarts (capped) | self-healing; logs in `/data/log` |
 | Appliance crash-loop | auto-disable sentinel after cap | SSH in, investigate, remove sentinel |
-| Appliance hang | no watchdog → box stays up, base healthy | SSH kill; sentinel skips it next boot |
+| Appliance hang | init keeps feeding the HW watchdog → box stays up, base healthy | SSH kill; sentinel skips it next boot |
 | Bad appliance update | health gate fails → sentinel persists | device reboots base-only; SSH fixes it |
 | Bad kernel flash | LK retry cap (~7) → other slot boots | automatic; or USB fastboot + known-good slot |
 | Bad kernel flash, target pre-marked (anti-pattern) | bootloop, **no** auto-fallback | USB fastboot (RESTART2 needs a living kernel) |

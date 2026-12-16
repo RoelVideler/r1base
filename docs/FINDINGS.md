@@ -81,6 +81,34 @@ skill `references/r1distro-build.md`.)
     - **Recovery floor unchanged:** r1metal on slot _a_ + stock backup; worst case = replug USB +
       `trig_flash.py`.
 
+## 2026-12-16 (session 10): startup screen on the base — v4.5 (splash helper)
+
+- **v4.5: panel startup screen.** New static helper `work/splash.c` (aarch64
+  musl-static, 66,912 B, ephemeral-docker build via `work/build-splash.sh`):
+  draws a boot-status screen on the ili9883 panel via fbdev — title + version +
+  4 status slots (storage / ssh / wifi / tailnet), Spleen 12x24 PSF2 font
+  (BSD-2, Frederic Cambus — license vendored in `work/spleen/`), loaded at
+  runtime from `/etc/spleen-12x24.psfu`.
+- Geometry from r1metal's proven fb.rs constants (480x640, 32 bpp; channel
+  offsets read from the kernel at runtime, not assumed; 3-page ring — page 0
+  drawn and panned once). PSF2 parser verified on the host against the real
+  font file (glyph 'R' dumps correctly oriented; unicode table flag=1,
+  512 glyphs, header 32). Failure policy: any fb/font problem → stderr + the
+  boot continues (stage 2b logs a kmsg warning).
+- init.sh: new stage **2b** (waits for /dev/fb0 via mdev with an mknod
+  fallback, then `splash boot <version>`) + `splash_slot` hooks at the 6a/6e/
+  6f/6g decisions. One-shot renderer, state in /tmp/splash.state — no resident
+  process, no tear. `splash off` (FBIOBLANK + backlight 0) reserved for the
+  appliance handoff (future stage 6h).
+- **Watchdog correction** (fixes session 9 + the appliance plan): the
+  bootloader DOES leave the hardware watchdog armed and init.sh feeds it every
+  5 s (stage 3) — the earlier "no hw watchdog in our config" claim came from a
+  config-file search that matched nothing and was wrong. The appliance-protection
+  conclusion is unchanged (a hang can't reboot the box) because init feeds the
+  watchdog regardless of appliance state.
+- **Not yet on device**: needs an image rebuild (`work/pack_r1distro.py`) + a
+  flash to verify on the panel. Version marker bumped to v4.5.
+
 ## 2026-12-16 (session 9): appliance plan — Rust decided; daemon lives on /data + boot-failure protection
 
 - **Decision: Rust** for the v1 appliance daemon (static `aarch64-unknown-linux-musl`, ephemeral
@@ -91,8 +119,9 @@ skill `references/r1distro-build.md`.)
   Boot integration = init.sh stage 6h (after tailscale 6g), gated on DATA_OK + absent DISABLED
   sentinel, supervised like 6e/6g.
 - **Boot-failure protection** (plan: `docs/research/r1walkie-appliance-plan.md`): a userspace appliance
-  cannot bootloop the device (it starts late; and our 4.19 config has NO hardware watchdog, so a
-  hang can't even trigger a reboot); crash-loop auto-disable via a start-marker sentinel that
+  cannot bootloop the device (it starts late, and the bootloader-armed hardware watchdog is fed by
+  init every 5 s regardless of appliance state — a hang can't trigger a reboot); crash-loop
+  auto-disable via a start-marker sentinel that
   survives hard reboots; safe-update protocol (sentinel before swap, health gate clears it);
   kernel layer already covered by LK retry cap (~7 attempts → unbootable → other slot) + post-boot
   slot marking (6a2); software fastboot entry (RESTART2 "bootloader", ~9 s, no user action) means
@@ -471,6 +500,9 @@ busybox lacks a `crc32` applet — mark_slot computes it in C.
 - `work/pack_r1distro.py` — packs boot.img onto the r1metal base (`r1-66/prebuilt/r1metal-boot.img`),
   swapping only the ramdisk; self-tests + re-parse asserts. **`OUT` currently = v4.2.**
 - `work/pack_boot.py` — `BootImage` class (page-aligned sections, SHA1 id).
+- `work/splash.c` + `work/build-splash.sh` + `work/spleen/` — v4.5 startup-screen helper
+  (static aarch64 musl; Spleen 12x24 PSF2 font staged to `/etc/`; binary + font staged into
+  `initramfs/root/{sbin,etc}/` by the build script).
 - `initramfs/root/{init,init.sh,etc/inittab}` — `init` = busybox ELF copy; `init.sh` = bring-up
   (kmsg stream removed; §6 networking + §6a2 mark_slot + §6d authorized_keys append); `inittab` =
   `::sysinit:/bin/sh /init.sh` + `ttyGS0::respawn:/bin/sh`.
@@ -502,6 +534,7 @@ busybox lacks a `crc32` applet — mark_slot computes it in C.
       interactive SSH (PTY) + tailscale autostart. **Done 2026-12-13 — the R1 runs disconnected from the
       Studio.**
 - [ ] Note: **wlan0 MAC varies per boot** — use the tailnet 100.x address, not the LAN IP.
+- [ ] **Flash v4.5** (splash startup screen) once the next image is built — verify on panel.
 - [ ] **r1walkie appliance v1**: scaffold the Rust daemon per `docs/research/r1walkie-appliance-plan.md`
       (Rust decided 2026-12-16; /data placement, sentinel-gated supervision).
 - [ ] Then: F2FS rootfs proper, local AI client → oMLX + Hermes gateway over the tailnet.
