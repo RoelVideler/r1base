@@ -110,7 +110,7 @@ Run the `work/` scripts from the repo root.
 On-device verified: console, WiFi auto-join, SSH + PTY, tailscale node persistence across
 reboots, and wireless A/B self-flash in **both** directions. Known quirks (plain `reboot`
 swallowed, WiFi MAC randomization, active-slot write protection) are documented in FINDINGS.
-v4.5 (startup screen; time sync, service supervision, persistent logging) is on-device verified
+v4.6 (startup screen with live status + battery; on-device screenshot mechanism; time sync, service supervision, persistent logging) is on-device verified
 (2026-12-14), including RTC survival across reboots.
 
 ## Companion repo

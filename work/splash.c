@@ -10,6 +10,8 @@
  *   splash boot [version]   backlight on, reset slots, draw the initial screen
  *   splash slot N TEXT...   set slot N (0..3), redraw
  *   splash off              panel powerdown (FBIOBLANK 4) + backlight off
+ *   splash shot [file]      dump the DISPLAYED page as PPM (P6) — the screenshot
+ *                           mechanism; writes to `file` or stdout
  *
  * Panel geometry — r1metal's proven mtkfb constants (their fb.rs unit tests):
  *   480x640, 32 bpp, channels R@0/G@8/B@16 (read from the kernel at runtime,
@@ -81,7 +83,7 @@
 #define FB_BLANK_UNBLANK    0
 #define FB_BLANK_POWERDOWN  4
 
-#define NSLOTS    4
+#define NSLOTS    5
 #define SLOT_MAX  38          /* chars; 12 px font on 480 px = 40 cols, keep margin */
 #define TITLE     "RABBIT R1"
 
@@ -359,6 +361,31 @@ int main(int argc, char **argv) {
         }
         return 0;
     }
-    fprintf(stderr, "usage: splash boot [version] | splash slot N TEXT | splash off\n");
+    if (argc >= 2 && !strcmp(argv[1], "shot")) {
+        struct fbdev d;
+        if (fb_open(&d) < 0) return 1;
+        struct fbvarinfo var;                       /* the page actually on screen */
+        if (ioctl(d.fd, FBIOGET_VSCREENINFO, &var) < 0) { fb_close(&d); return 1; }
+        size_t off = (size_t)var.yoffset * d.line_bytes;
+        if (off + (size_t)d.line_bytes * d.h > d.len) off = 0;
+        const uint8_t *base = (const uint8_t *)d.map + off;
+        FILE *out = stdout;
+        if (argc >= 3) {
+            out = fopen(argv[2], "wb");
+            if (!out) { perror(argv[2]); fb_close(&d); return 1; }
+        }
+        fprintf(out, "P6\n%u %u\n255\n", d.w, d.h);
+        for (uint32_t y = 0; y < d.h; y++) {
+            const uint32_t *row = (const uint32_t *)(base + (size_t)y * d.line_bytes);
+            for (uint32_t x = 0; x < d.w; x++) {
+                uint32_t p = row[x];                /* fb_open validated R0/G8/B16 */
+                fputc(p & 0xFF, out); fputc((p >> 8) & 0xFF, out); fputc((p >> 16) & 0xFF, out);
+            }
+        }
+        if (out != stdout) fclose(out);
+        fb_close(&d);
+        return 0;
+    }
+    fprintf(stderr, "usage: splash boot [version] | splash slot N TEXT | splash off | splash shot [file]\n");
     return 0;
 }

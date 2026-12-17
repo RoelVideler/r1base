@@ -20,7 +20,7 @@ export HOME=/root
 klog() { echo "[init] $*" > /dev/kmsg 2>/dev/null; }
 
 # distro version marker — queryable over SSH: cat /etc/r1distro-version
-echo "v4.5" > /etc/r1distro-version 2>/dev/null
+echo "v4.6" > /etc/r1distro-version 2>/dev/null
 
 # ---- 1. minimal pseudo-filesystems -------------------------------------------------
 mount -t proc   proc   /proc          2>/dev/null
@@ -54,7 +54,7 @@ fi
 # One-shot renderer (draws + exits; state in /tmp/splash.state). Never blocks
 # or fails the boot: any error is logged to kmsg and the screen stays dark.
 # Later stages report via splash_slot N "text":
-#   0=storage  1=ssh  2=wifi  3=tailnet
+#   0=storage  1=ssh  2=wifi  3=tailnet  4=battery
 SPLASH=""
 if [ ! -e /dev/fb0 ] && [ -e /sys/class/graphics/fb0/dev ]; then
     # mdev normally creates this node; fall back to mknod (sysfs dev is "major:minor")
@@ -332,6 +332,30 @@ else
     klog "tailscale: /data/tailscale/tailscaled not found — skipping autostart"
     splash_slot 3 "tailnet: not installed"
 fi
+
+# 6g2. status poller (v4.6): keep the startup screen LIVE after boot — battery
+# level every 60 s (slot 4), tailnet slot promoted/demoted as tailscale0 gains or
+# loses its address (slot 3), wifi state mirrored from the supplicant (slot 2).
+# Pure shell, one wpa_cli + a few sysfs reads per minute; no-op when SPLASH unset.
+( ts_up=0
+  while true; do
+      cap=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null)
+      st=$(cat /sys/class/power_supply/battery/status 2>/dev/null)
+      [ -n "$cap" ] && splash_slot 4 "battery: ${cap}% (${st:-?})"
+      if ip addr show tailscale0 2>/dev/null | grep -q "inet "; then
+          [ "$ts_up" = 0 ] && { splash_slot 3 "tailnet: up"; ts_up=1; }
+      else
+          [ "$ts_up" = 1 ] && { splash_slot 3 "tailnet: down"; ts_up=0; }
+      fi
+      if [ -f "$R1D/wifi.conf" ]; then
+          if /sbin/wpa_cli -p /var/run/wpa_supplicant status 2>/dev/null | grep -q 'wpa_state=COMPLETED'; then
+              splash_slot 2 "wifi: connected"
+          else
+              splash_slot 2 "wifi: NO link"
+          fi
+      fi
+      sleep 60
+  done ) &
 
 klog "networking stage complete"
 

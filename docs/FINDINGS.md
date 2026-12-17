@@ -1,6 +1,6 @@
 # Rabbit R1 — Project Findings & State
 
-_Updated 2026-12-16 (session 11: **v4.5 FLASHED + verified — wireless flash v4.4@b → v4.5@a (poll-1 recovery, every sha/CRC gate green, old slot-a backed up on /data); startup screen live on the panel: kmsg shows the PWM driver driving the backlight on and "splash: startup screen up". Marking docs corrected: ab_flash marks the target 0x9F — the session-7 empirical correction supersedes the research's never-pre-mark recommendation.**)_
+_Updated 2026-12-17 (session 12: **v4.6 live — screen feedback cycle closed: live status updates (tailnet promotes, wifi mirrors), battery slot, and an on-device screenshot mechanism (`splash shot` → PPM → `work/fbshot.py` → PNG); verified by capturing the actual panel.**)_
 
 **Project goal (user-stated, 2026-12-13):** the R1 becomes a **walkie-talkie terminal for Hermes Agent** —
 voice I/O (mic / speaker / button / LED / screen) on the device; the brain (STT/TTS/LLM) stays on the Mac
@@ -12,7 +12,7 @@ _Device: Rabbit R1, serial `YOUR_R1_SERIAL`, MT6765 (8× Cortex-A53, ~4 GB RAM).
 
 ## TL;DR
 
-**Our distro (now v4.5) is networked, on the tailnet, and wirelessly re-flashable — the R1 needs no USB
+**Our distro (now v4.6) is networked, on the tailnet, and wirelessly re-flashable — the R1 needs no USB
 cable for day-to-day work *or* firmware updates.** It boots, auto-joins WiFi from `/data/r1distro/wifi.conf`,
 takes a DHCP lease via the static `udhcpc_helper`, serves **dropbear on `0.0.0.0:22`** (interactive PTY
 shells work — devpts baked in), and **tailscaled autostarts + keeps it on the tailnet as `r1` @
@@ -23,17 +23,18 @@ control-block priority → `reboot -f`** (tool: `tools/ab_flash.py`). Proven 202
 v4.3@a→v4.3@b via `ab_flash.py`; third wireless flash 2026-12-16: v4.4@b→v4.5@a), no USB. See session 5 below.
 Filesystem is **F2FS** (no ext4 in the kernel). **v4.5 adds a startup screen**: the panel shows boot status
 (title, version, storage/ssh/wifi/tailnet slots) via the static `splash` helper — failure-safe by design,
-verified on device 2026-12-16 (backlight confirmed on by the PWM driver in kmsg).
+verified on device 2026-12-16 (backlight confirmed on by the PWM driver in kmsg); v4.6 keeps the
+screen live (battery, tailnet up/down, wifi mirror) and adds on-device screenshots (`splash shot`).
 
 ## Current verified state (v4.5, 2026-12-16)
 
 | Item | State |
 |---|---|
-| Firmware | kernel `4.19.191-r1metal` build #754 (clang 23.1.3); **slot _a_ = v4.5 (active), slot _b_ = v4.4 (fallback)** — active alternates per A/B flash |
+| Firmware | kernel `4.19.191-r1metal` build #754 (clang 23.1.3); **slot _b_ = v4.6 (active), slot _a_ = v4.5 (fallback)** — active alternates per A/B flash |
 | Bootloader | unlocked (`verifiedbootstate=orange`) |
-| Slots | active _a_ (prio 15, marked) / fallback _b_ v4.4 (prio 14) — read `androidboot.slot_suffix` from `/proc/cmdline` for the live one. Slot-a pre-flash contents backed up on `/data` (session 11) |
-| Boot | v4.5 boots straight to network: auto-WiFi + SSH at boot, no USB needed; **startup screen on the panel from t≈0.75 s** |
-| Display | **startup screen live (v4.5)** — static `splash` helper draws fb0 (480x640, Spleen 12x24 PSF2) + backlight on (PWM driver confirms in kmsg); status slots update at the 6a/6e/6f/6g decisions; `splash off` reserved for the appliance handoff |
+| Slots | active _b_ (prio 15, marked) / fallback _a_ v4.5 (prio 14) — read `androidboot.slot_suffix` from `/proc/cmdline` for the live one. Pre-flash slot contents backed up on `/data` (sessions 11–12) |
+| Boot | v4.6 boots straight to network: auto-WiFi + SSH at boot, no USB needed; **startup screen on the panel from t≈0.75 s** |
+| Display | **startup screen live (v4.6)** — `splash` draws fb0 (480x640, Spleen 12x24 PSF2) + backlight on; **live poller (6g2)**: battery slot, tailnet up/down, wifi mirror (60 s cycle); **`splash shot`** dumps the displayed page as PPM — screenshot mechanism, `work/fbshot.py` → PNG; `splash off` reserved for appliance handoff |
 | Console | live CDC-ACM gadget; root shell `uid=0` (recovery-only now) |
 | SSH | **dropbear on `0.0.0.0:22`**; ed25519 host key persists on `/data`; 4 keys baked; interactive shells work (devpts baked in) |
 | Tailscale | **on tailnet as `r1` @ R1_TAILNET_IP** (tailscale0 /32); tailscaled 1.104.7 from `/data/tailscale/`, state on `/data`; supervised autostart |
@@ -85,6 +86,26 @@ skill `references/r1distro-build.md`.)
       gates the reboot, auto-restore on mismatch.
     - **Recovery floor unchanged:** r1metal on slot _a_ + stock backup; worst case = replug USB +
       `trig_flash.py`.
+
+## 2026-12-17 (session 12): screen feedback cycle — live status + battery + screenshot mechanism (v4.6)
+
+- **User saw the v4.5 screen** (first visual confirmation): rendering perfect (orientation,
+  glyphs, colors — verified via an fb capture), but states froze at their boot values and
+  there was no battery indicator. `/tmp/splash.state` proved all four boot-time updates
+  HAD fired — the gap was post-boot liveness, not the slot mechanism.
+- **v4.6 fixes**: init.sh stage **6g2 — status poller** (pure shell, 60 s cycle, no new
+  binaries): battery from `/sys/class/power_supply/battery` (slot 4, e.g. "battery: 83%
+  (Charging)"), tailnet slot promoted/demoted as tailscale0 gains/loses its inet (slot 3),
+  wifi state mirrored from the supplicant (slot 2). splash: NSLOTS 4→5 + **`shot` mode**
+  (dumps the displayed page as PPM P6 — the screenshot mechanism) + `work/fbshot.py`
+  (PPM/raw → PNG, stdlib only).
+- **Flashed v4.5@a → v4.6@b** (`ab_flash.py --backup --yes`, all gates green; old slot b =
+  v4.4 backed up, sha256 `ac831682…c9d19a`); **poll-1 recovery**. Verified end-to-end:
+  state file shows `tailnet: up` + `battery: 83% (Charging)`; on-device `splash shot` →
+  PPM → `fbshot.py` → PNG → vision check: all five status lines render correctly.
+- **Tooling note**: dropbear has no sftp-server — `scp` fails ("Connection closed"); use
+  the `ssh 'cat file' > local` pattern (as `ab_flash.py` already does).
+- Fallback chain now: b = v4.6 (active) / a = v4.5 / `/data` backups of both pre-flash slots.
 
 ## 2026-12-16 (session 11): v4.5 FLASHED — startup screen verified on device; marking docs corrected
 
