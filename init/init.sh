@@ -20,7 +20,7 @@ export HOME=/root
 klog() { echo "[init] $*" > /dev/kmsg 2>/dev/null; }
 
 # distro version marker — queryable over SSH: cat /etc/r1distro-version
-echo "v4.7" > /etc/r1distro-version 2>/dev/null
+echo "v4.8" > /etc/r1distro-version 2>/dev/null
 
 # ---- 1. minimal pseudo-filesystems -------------------------------------------------
 mount -t proc   proc   /proc          2>/dev/null
@@ -333,27 +333,34 @@ else
     splash_slot 3 "tailnet: not installed"
 fi
 
-# 6g2. status poller (v4.7): DEBUG SCREEN — live telemetry every 2 s.
-# mic peak + button/wheel come from /sbin/mon (one short-lived process);
-# everything else is /proc + sysfs read in shell; one `splash multi` redraw
-# per cycle. Gated on SPLASH (no screen, no poller); the boot never waits.
+# 6g2. status poller (v4.8): DEBUG SCREEN — live telemetry every ~2.1 s.
+# mic + accel/gyro + button/wheel from /sbin/mon (it holds the evdev fds open
+# ~1.9 s of each cycle so presses are buffered, not missed, and each counted
+# press fires a vibration pulse); everything else is /proc + sysfs in shell;
+# one `splash multi` redraw. Gated on SPLASH; the boot never waits on it.
 if [ "$SPLASH" = 1 ]; then
-( prev_idle=0 prev_tot=0 wheel=0 n=0 tcpu=""
+( prev_idle=0 prev_tot=0 wheel=0 presses=0 n=0 tcpu=""
   for z in /sys/class/thermal/thermal_zone*; do
       [ "$(cat "$z/type" 2>/dev/null)" = "mtktscpu" ] && tcpu="$z"
   done
   while true; do
       n=$((n+1))
-      # --- hardware monitor: mic + buttons (one process, ~0.3 s) ---
-      mo=$(/sbin/mon 2>/dev/null)
+      mo=$(/sbin/mon 1900 2>/dev/null)
       mic=$(printf '%s\n' "$mo" | awk '$1=="mic"{print $2}')
+      acc=$(printf '%s\n' "$mo" | awk '$1=="acc"{print $2, $3, $4}')
+      gyro=$(printf '%s\n' "$mo" | awk '$1=="gyro"{print $2, $3, $4}')
+      bp=$(printf '%s\n' "$mo" | awk '$1=="btnpress"{print $2}')
       btn=$(printf '%s\n' "$mo" | awk '$1=="btn"{print $2}')
       wh=$(printf '%s\n' "$mo" | awk '$1=="wheel"{print $2}')
+      presses=$((presses + ${bp:-0}))
       case "$wh" in
           +[0-9]*) wheel=$((wheel + ${wh#?})) ;;
           -[0-9]*) wheel=$((wheel - ${wh#?})) ;;
           *)       wheel=$((wheel + 0)) ;;
       esac
+      case "$acc"  in ''|--*) sl8="acc: --"  ;; *) sl8="acc: $acc"  ;; esac
+      case "$gyro" in ''|--*) sl9="gyro: --" ;; *) sl9="gyro: $gyro" ;; esac
+      case "$mic"  in ''|*[!0-9]*) sl7="mic: ${mic:-?}" ;; *) sl7="mic: peak $mic" ;; esac
       # --- memory / cpu / temperature ---
       mem=$(awk '/^MemAvailable/{printf "%.1f", $2/1048576}' /proc/meminfo)
       memt=$(awk '/^MemTotal/{printf "%.1f", $2/1048576}' /proc/meminfo)
@@ -380,11 +387,10 @@ if [ "$SPLASH" = 1 ]; then
       if pidof dropbear >/dev/null 2>&1; then sl1="ssh: up on :22"; else sl1="ssh: DOWN"; fi
       if /sbin/wpa_cli -p /var/run/wpa_supplicant status 2>/dev/null | grep -q "wpa_state=COMPLETED"; then sl2="wifi: connected"; else sl2="wifi: NO link"; fi
       if ip addr show tailscale0 2>/dev/null | grep -q "inet "; then sl3="tailnet: up"; elif [ "$n" -le 10 ]; then sl3="tailnet: starting"; else sl3="tailnet: down"; fi
-      case "$mic" in ''|*[!0-9]*) sl7="mic: ${mic:-?}" ;; *) sl7="mic: peak $mic" ;; esac
       up=$(awk '{s=int($1); printf "%d:%02d", s/3600, (s%3600)/60}' /proc/uptime)
-      if [ "$con" = 1 ]; then sl9="up: $up chg: $cty"; else sl9="up: $up chg: off"; fi
-      /sbin/splash multi "$sl0" "$sl1" "$sl2" "$sl3" "$bat" "mem: ${mem}G/${memt}G" "$sl6" "$sl7" "btn: ${btn:-?} wh ${wheel}" "$sl9" 2>/dev/null
-      sleep 2
+      if [ "$con" = 1 ]; then sl11="up: $up chg: $cty"; else sl11="up: $up chg: off"; fi
+      /sbin/splash multi "$sl0" "$sl1" "$sl2" "$sl3" "$bat" "mem: ${mem}G/${memt}G" "$sl6" "$sl7" "$sl8" "$sl9" "btn: ${presses}x ${btn:-?} wh ${wheel}" "$sl11" 2>/dev/null
+      sleep 0.1
   done ) &
 fi
 

@@ -1,6 +1,6 @@
 # Rabbit R1 — Project Findings & State
 
-_Updated 2026-12-17 (session 13: **v4.7 debug screen — 10 live telemetry lines every 2 s (storage/ssh/wifi/tailnet, battery V+mA+°C, memory, CPU%+load+temp, mic peak, PTT button + wheel, uptime/charger); new `mon` helper ports r1metal's verified mic sequence and evdev button state; r1walkie versioning policy: dev versions 0.x, 1.0+ only when fully working.**)_
+_Updated 2026-12-17 (session 14: **v4.8 — debug screen round 2: accelerometer verified live (gravity z≈9820 mm/s² upright), gyroscope slot raw-but-unverified, button edge detection fixed (6 user presses + 5 wheel edges caught), vibration motor found and coupled to presses (2.3–3.2 V LDO, brightness = amplitude).**)_
 
 **Project goal (user-stated, 2026-12-13):** the R1 becomes a **walkie-talkie terminal for Hermes Agent** —
 voice I/O (mic / speaker / button / LED / screen) on the device; the brain (STT/TTS/LLM) stays on the Mac
@@ -32,11 +32,11 @@ v4.7 turns it into a live **debug screen** (10 telemetry lines incl. mic level a
 
 | Item | State |
 |---|---|
-| Firmware | kernel `4.19.191-r1metal` build #754 (clang 23.1.3); **slot _a_ = v4.7 (active), slot _b_ = v4.6 (fallback)** — active alternates per A/B flash |
+| Firmware | kernel `4.19.191-r1metal` build #754 (clang 23.1.3); **slot _b_ = v4.8 (active), slot _a_ = v4.7 (fallback)** — active alternates per A/B flash |
 | Bootloader | unlocked (`verifiedbootstate=orange`) |
-| Slots | active _a_ (prio 15, marked) / fallback _b_ v4.6 (prio 14) — read `androidboot.slot_suffix` from `/proc/cmdline` for the live one. Pre-flash slot contents backed up on `/data` (sessions 11–13) |
-| Boot | v4.7 boots straight to network: auto-WiFi + SSH at boot, no USB needed; **startup screen on the panel from t≈0.75 s** |
-| Display | **debug screen live (v4.7)** — 10 slots refreshed every 2 s by the init 6g2 poller: storage/ssh/wifi/tailnet, battery (%, V, mA, °C), mem, cpu%+load+temp, mic peak, PTT button + wheel, uptime/charger; `mon` helper does mic + evdev; `splash multi` redraws in one call; `splash shot` screenshot mechanism |
+| Slots | active _b_ (prio 15, marked) / fallback _a_ v4.7 (prio 14) — read `androidboot.slot_suffix` from `/proc/cmdline` for the live one. Pre-flash slot contents backed up on `/data` (sessions 11–14) |
+| Boot | v4.8 boots straight to network: auto-WiFi + SSH at boot, no USB needed; **startup screen on the panel from t≈0.75 s** |
+| Display | **debug screen live (v4.8)** — 12 slots refreshed every ~2.1 s: storage/ssh/wifi/tailnet, battery (%, V, mA, °C), mem, cpu%+load+temp, mic peak, **accelerometer (verified)**, gyroscope (raw, unverified), button press count + held state + wheel, uptime/charger; `mon` holds evdev open ~1.9 s/cycle (no missed presses), fires a vibration pulse per press; `splash multi` redraws; `splash shot` screenshots |
 | Console | live CDC-ACM gadget; root shell `uid=0` (recovery-only now) |
 | SSH | **dropbear on `0.0.0.0:22`**; ed25519 host key persists on `/data`; 4 keys baked; interactive shells work (devpts baked in) |
 | Tailscale | **on tailnet as `r1` @ R1_TAILNET_IP** (tailscale0 /32); tailscaled 1.104.7 from `/data/tailscale/`, state on `/data`; supervised autostart |
@@ -88,6 +88,47 @@ skill `references/r1distro-build.md`.)
       gates the reboot, auto-restore on mismatch.
     - **Recovery floor unchanged:** r1metal on slot _a_ + stock backup; worst case = replug USB +
       `trig_flash.py`.
+
+## 2026-12-17 (session 14): debug screen round 2 — sensors, motor, button fix (v4.8)
+
+- **User report**: the btn state never changed when the button was pressed; asked for
+  the accel/gyro on the screen and the vibration motor coupled to the button; noted
+  (from an exploded view) that the motor module may support more than on-off.
+- **Button fix — root cause**: v4.7's mon sampled EVIOCGKEY once per ~2 s cycle with
+  the evdev fds closed between runs — a short press ended between samples, and with
+  no fd open the kernel drops the events entirely. **v4.8**: mon opens the evdev fds
+  FIRST and holds them ~1.9 s of each ~2.1 s cycle (the kernel buffers events for
+  open clients), then a watch phase drains + polls them; press edges counted with a
+  100 ms dedupe (mtk-kpd and mtk-pmic-keys both report KEY_POWER); the poller
+  accumulates a running press count on screen. **Verified**: the user's 6 presses +
+  5 wheel edges during the build window were all caught (`btn: 6x up wh 5`).
+- **Vibration motor — found and characterized**: DT `regulator_vibrator` (compatible
+  `regulator-vibrator`) drives it from an **adjustable LDO: min-volt 2.3 V, max-volt
+  3.2 V**, current limits 15 µA–15 mA — so **amplitude IS addressable** (the user's
+  exploded-view hunch was right); frequency/waveform is NOT exposed by the interface.
+  Control: `/sys/class/leds/vibrator` (LED class) — `brightness` 0–255 = level,
+  `duration` = ms, `activate` = pulse trigger. A separate `step_motor_ms35774`
+  (compatible `relmon,ms35774`) is bound but exposes no control interface — left
+  alone. Button press → 120 ms pulse at level 200. Manual two-level test (255 vs 60,
+  250 ms) sent for the user to feel the amplitude difference.
+- **Accelerometer — r1metal's hub protocol, verified live**: write `0,0,20000000,0`
+  to `/sys/class/sensor/m_acc_misc/accbatch` + `1` to `accactive`; `/dev/m_acc_misc`
+  then yields 36-byte records (i64 timestamp, byte 9 = action — 0 = data — i32 LE
+  x/y/z at 12/16/20, mm/s²); drain stale records first (they survive off/on), switch
+  off after sampling. Device readings: z ≈ 9820–9830 upright — matches r1metal's
+  test vector (`[-136, 9811, 50]` "standing upright"). The `accactive`/`gyroactive`
+  read-backs are handles (1000 / 7505747), unchanged by our writes — data flows
+  regardless. Chips per `/dev/sensorlist`: **ICM4N607** accel+gyro on the nanohub.
+- **Gyroscope — slot present, values raw and UNVERIFIED**: same protocol via
+  `m_gyro_misc`; at rest the hub emits action=4 records with zero words; records seen
+  while the device was handled carried nonzero values, but the format/scale is
+  unconfirmed (no ground-truth rotation test yet). Screen shows the raw words,
+  labelled as-is. Follow-up: rotate-the-device capture to pin units/layout.
+- **Screen**: 12 slots, 34 px rows (y 192 + i·34, last row ends 590 < 632 bar):
+  storage/ssh/wifi/tailnet, bat, mem, cpu, mic, **acc**, **gyro**, **btn (count)**,
+  up+chg. Capture-verified: clean, nothing clipped.
+- **Flashed v4.7@a → v4.8@b** (gates green, poll-1); fallback a = v4.7, `/data`
+  backups intact.
 
 ## 2026-12-17 (session 13): debug screen (v4.7) + r1walkie versioning policy
 
