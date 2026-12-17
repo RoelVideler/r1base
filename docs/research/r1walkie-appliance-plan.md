@@ -108,3 +108,10 @@ aarch64-unknown-linux-musl`) → static binary → scp to `/data/r1walkie/`. Not
 system-wide. v1 ingredient lifts per the reuse map's recommended set: `base` + `hw/sound`
 (policy + jitter buffer) + `input` (evdev) + `codec/opus`; the impshell effects files
 (`pcm`/`mixer`/`fb`/`backlight`) ride along in the same daemon.
+
+## Versioning
+
+**Decision (2026-12-17): r1walkie development versions start at 0.x** (0.1, 0.2, …).
+We go to **1.0 only once the appliance has the full functionality we expect from it,
+working well**. The base (r1distro) keeps its own independent version line (v4.x) —
+the two never share numbers.

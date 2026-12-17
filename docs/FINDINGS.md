@@ -1,6 +1,6 @@
 # Rabbit R1 — Project Findings & State
 
-_Updated 2026-12-17 (session 12: **v4.6 live — screen feedback cycle closed: live status updates (tailnet promotes, wifi mirrors), battery slot, and an on-device screenshot mechanism (`splash shot` → PPM → `work/fbshot.py` → PNG); verified by capturing the actual panel.**)_
+_Updated 2026-12-17 (session 13: **v4.7 debug screen — 10 live telemetry lines every 2 s (storage/ssh/wifi/tailnet, battery V+mA+°C, memory, CPU%+load+temp, mic peak, PTT button + wheel, uptime/charger); new `mon` helper ports r1metal's verified mic sequence and evdev button state; r1walkie versioning policy: dev versions 0.x, 1.0+ only when fully working.**)_
 
 **Project goal (user-stated, 2026-12-13):** the R1 becomes a **walkie-talkie terminal for Hermes Agent** —
 voice I/O (mic / speaker / button / LED / screen) on the device; the brain (STT/TTS/LLM) stays on the Mac
@@ -12,7 +12,7 @@ _Device: Rabbit R1, serial `YOUR_R1_SERIAL`, MT6765 (8× Cortex-A53, ~4 GB RAM).
 
 ## TL;DR
 
-**Our distro (now v4.6) is networked, on the tailnet, and wirelessly re-flashable — the R1 needs no USB
+**Our distro (now v4.7) is networked, on the tailnet, and wirelessly re-flashable — the R1 needs no USB
 cable for day-to-day work *or* firmware updates.** It boots, auto-joins WiFi from `/data/r1distro/wifi.conf`,
 takes a DHCP lease via the static `udhcpc_helper`, serves **dropbear on `0.0.0.0:22`** (interactive PTY
 shells work — devpts baked in), and **tailscaled autostarts + keeps it on the tailnet as `r1` @
@@ -24,17 +24,19 @@ v4.3@a→v4.3@b via `ab_flash.py`; third wireless flash 2026-12-16: v4.4@b→v4.
 Filesystem is **F2FS** (no ext4 in the kernel). **v4.5 adds a startup screen**: the panel shows boot status
 (title, version, storage/ssh/wifi/tailnet slots) via the static `splash` helper — failure-safe by design,
 verified on device 2026-12-16 (backlight confirmed on by the PWM driver in kmsg); v4.6 keeps the
-screen live (battery, tailnet up/down, wifi mirror) and adds on-device screenshots (`splash shot`).
+screen live (battery, tailnet up/down, wifi mirror) and adds on-device screenshots (`splash shot`);
+v4.7 turns it into a live **debug screen** (10 telemetry lines incl. mic level and button, via the
+`mon` helper).
 
 ## Current verified state (v4.5, 2026-12-16)
 
 | Item | State |
 |---|---|
-| Firmware | kernel `4.19.191-r1metal` build #754 (clang 23.1.3); **slot _b_ = v4.6 (active), slot _a_ = v4.5 (fallback)** — active alternates per A/B flash |
+| Firmware | kernel `4.19.191-r1metal` build #754 (clang 23.1.3); **slot _a_ = v4.7 (active), slot _b_ = v4.6 (fallback)** — active alternates per A/B flash |
 | Bootloader | unlocked (`verifiedbootstate=orange`) |
-| Slots | active _b_ (prio 15, marked) / fallback _a_ v4.5 (prio 14) — read `androidboot.slot_suffix` from `/proc/cmdline` for the live one. Pre-flash slot contents backed up on `/data` (sessions 11–12) |
-| Boot | v4.6 boots straight to network: auto-WiFi + SSH at boot, no USB needed; **startup screen on the panel from t≈0.75 s** |
-| Display | **startup screen live (v4.6)** — `splash` draws fb0 (480x640, Spleen 12x24 PSF2) + backlight on; **live poller (6g2)**: battery slot, tailnet up/down, wifi mirror (60 s cycle); **`splash shot`** dumps the displayed page as PPM — screenshot mechanism, `work/fbshot.py` → PNG; `splash off` reserved for appliance handoff |
+| Slots | active _a_ (prio 15, marked) / fallback _b_ v4.6 (prio 14) — read `androidboot.slot_suffix` from `/proc/cmdline` for the live one. Pre-flash slot contents backed up on `/data` (sessions 11–13) |
+| Boot | v4.7 boots straight to network: auto-WiFi + SSH at boot, no USB needed; **startup screen on the panel from t≈0.75 s** |
+| Display | **debug screen live (v4.7)** — 10 slots refreshed every 2 s by the init 6g2 poller: storage/ssh/wifi/tailnet, battery (%, V, mA, °C), mem, cpu%+load+temp, mic peak, PTT button + wheel, uptime/charger; `mon` helper does mic + evdev; `splash multi` redraws in one call; `splash shot` screenshot mechanism |
 | Console | live CDC-ACM gadget; root shell `uid=0` (recovery-only now) |
 | SSH | **dropbear on `0.0.0.0:22`**; ed25519 host key persists on `/data`; 4 keys baked; interactive shells work (devpts baked in) |
 | Tailscale | **on tailnet as `r1` @ R1_TAILNET_IP** (tailscale0 /32); tailscaled 1.104.7 from `/data/tailscale/`, state on `/data`; supervised autostart |
@@ -86,6 +88,40 @@ skill `references/r1distro-build.md`.)
       gates the reboot, auto-restore on mismatch.
     - **Recovery floor unchanged:** r1metal on slot _a_ + stock backup; worst case = replug USB +
       `trig_flash.py`.
+
+## 2026-12-17 (session 13): debug screen (v4.7) + r1walkie versioning policy
+
+- **User feedback on the v4.6 screen**: make it a real debug screen — free memory,
+  CPU, battery/charger stats (V, mA), mic level, sensors, the button. Also:
+  **r1walkie versions start at 0.x** for development; 1.0+ only once the full
+  expected functionality works well. (Base r1distro keeps its own v4.x line.)
+- **Device survey**: `/sys/class/power_supply/battery` exposes capacity, voltage_now
+  (µV), current_now (µA), temperature, status, health, cycle_count; charger node
+  `mt6370_pmu_charger` (online/type); thermal zones found by name (mtktscpu etc.);
+  input: event0 mtk-kpd + event1 mtk-pmic-keys (KEY_POWER duplicate reporters),
+  event2 och1970 wheel, event3 touch. busybox has awk/cut/sed.
+- **v4.7**: screen grows to **10 slots** (compact 38 px rows) + new `splash multi`
+  mode (all slots in one redraw per cycle). New static helper **`mon`** (work/mon.c):
+  one-shot mic peak + button/wheel state, printed as key-value lines. The mic path
+  is r1metal's on-hardware-verified sequence ported to C (mixer.rs ioctl structs
+  with `_Static_assert` size pins; card.rs 5-control ON / 2-control OFF; pcm.rs
+  hw-params recipe: 48 kHz mono S16, period 1024 × 8, RW_INTERLEAVED); the mic is
+  switched ON only for the ~85 ms measurement, then OFF again. Buttons via
+  EVIOCGKEY (true held state, duplicate reporters merged); wheel via non-blocking
+  edge drain. The init 6g2 poller now runs every 2 s: mon + /proc + sysfs in shell,
+  one `splash multi` redraw.
+- **Flashed v4.6@b → v4.7@a** (all gates green; old slot a = v4.5 backed up,
+  sha256 `8f41660b…0bfade`); **poll-1 recovery**. **Verified on device**: all ten
+  lines live — `bat: 99% 4.38V +42mA Chg 32C`, `mem: 3.6G/3.8G`,
+  `cpu: 0% ld 6.52 35.4C`, `mic: peak 172` (stable noise floor across calls;
+  r1metal's silence threshold is 64, so this is real mic data), `btn: up wh 0`,
+  `up: 0:00 chg: USB`; `splash shot` → fbshot.py → vision check: clean 10-line
+  layout, nothing clipped.
+- **Observation**: loadavg sits at 6.5–12.0 while the CPU is near-idle
+  (/proc/stat) — some task(s) in D-state; harmless so far, now visible on the
+  debug screen (ld field) for follow-up.
+- Fallback chain now: a = v4.7 (active) / b = v4.6 / `/data` backups of both
+  pre-flash slots.
 
 ## 2026-12-17 (session 12): screen feedback cycle — live status + battery + screenshot mechanism (v4.6)
 
@@ -512,6 +548,7 @@ busybox lacks a `crc32` applet — mark_slot computes it in C.
   under a sentinel-gated supervised wrapper. Boot-failure protection: userspace
   appliance cannot bootloop; LK retry cap + post-boot marking cover kernel flashes;
   RESTART2 "bootloader" = buttonless software fastboot. Plan: `docs/research/r1walkie-appliance-plan.md`.
+- **2026-12-17 (session 13)**: r1walkie versioning — development versions start at **0.x** (0.1, 0.2, …); **1.0+ only once the appliance has the full expected functionality set, working well**. The base r1distro keeps its own independent version line (currently v4.7).
 
 ## Tooling
 

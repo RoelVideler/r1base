@@ -20,7 +20,7 @@ export HOME=/root
 klog() { echo "[init] $*" > /dev/kmsg 2>/dev/null; }
 
 # distro version marker — queryable over SSH: cat /etc/r1distro-version
-echo "v4.6" > /etc/r1distro-version 2>/dev/null
+echo "v4.7" > /etc/r1distro-version 2>/dev/null
 
 # ---- 1. minimal pseudo-filesystems -------------------------------------------------
 mount -t proc   proc   /proc          2>/dev/null
@@ -333,29 +333,60 @@ else
     splash_slot 3 "tailnet: not installed"
 fi
 
-# 6g2. status poller (v4.6): keep the startup screen LIVE after boot — battery
-# level every 60 s (slot 4), tailnet slot promoted/demoted as tailscale0 gains or
-# loses its address (slot 3), wifi state mirrored from the supplicant (slot 2).
-# Pure shell, one wpa_cli + a few sysfs reads per minute; no-op when SPLASH unset.
-( ts_up=0
+# 6g2. status poller (v4.7): DEBUG SCREEN — live telemetry every 2 s.
+# mic peak + button/wheel come from /sbin/mon (one short-lived process);
+# everything else is /proc + sysfs read in shell; one `splash multi` redraw
+# per cycle. Gated on SPLASH (no screen, no poller); the boot never waits.
+if [ "$SPLASH" = 1 ]; then
+( prev_idle=0 prev_tot=0 wheel=0 n=0 tcpu=""
+  for z in /sys/class/thermal/thermal_zone*; do
+      [ "$(cat "$z/type" 2>/dev/null)" = "mtktscpu" ] && tcpu="$z"
+  done
   while true; do
-      cap=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null)
-      st=$(cat /sys/class/power_supply/battery/status 2>/dev/null)
-      [ -n "$cap" ] && splash_slot 4 "battery: ${cap}% (${st:-?})"
-      if ip addr show tailscale0 2>/dev/null | grep -q "inet "; then
-          [ "$ts_up" = 0 ] && { splash_slot 3 "tailnet: up"; ts_up=1; }
+      n=$((n+1))
+      # --- hardware monitor: mic + buttons (one process, ~0.3 s) ---
+      mo=$(/sbin/mon 2>/dev/null)
+      mic=$(printf '%s\n' "$mo" | awk '$1=="mic"{print $2}')
+      btn=$(printf '%s\n' "$mo" | awk '$1=="btn"{print $2}')
+      wh=$(printf '%s\n' "$mo" | awk '$1=="wheel"{print $2}')
+      case "$wh" in
+          +[0-9]*) wheel=$((wheel + ${wh#?})) ;;
+          -[0-9]*) wheel=$((wheel - ${wh#?})) ;;
+          *)       wheel=$((wheel + 0)) ;;
+      esac
+      # --- memory / cpu / temperature ---
+      mem=$(awk '/^MemAvailable/{printf "%.1f", $2/1048576}' /proc/meminfo)
+      memt=$(awk '/^MemTotal/{printf "%.1f", $2/1048576}' /proc/meminfo)
+      cs=$(awk -v pi="$prev_idle" -v pt="$prev_tot" 'NR==1{i=$5+$6;t=$2+$3+$4+$5+$6+$7+$8+$9;p="--";if(pt>0&&t>=pt&&i>=pi){d=t-pt;di=i-pi;if(d>0)p=int((d-di)*100/d)}print p,i,t}' /proc/stat)
+      set -- $cs; cpu=$1; prev_idle=$2; prev_tot=$3
+      ld=$(cut -d" " -f1 /proc/loadavg)
+      if [ -n "$tcpu" ]; then
+          tp=$(awk '{printf "%.1f", $1/1000}' "$tcpu/temp" 2>/dev/null)
+          sl6="cpu: ${cpu}% ld ${ld} ${tp}C"
       else
-          [ "$ts_up" = 1 ] && { splash_slot 3 "tailnet: down"; ts_up=0; }
+          sl6="cpu: ${cpu}% ld ${ld}"
       fi
-      if [ -f "$R1D/wifi.conf" ]; then
-          if /sbin/wpa_cli -p /var/run/wpa_supplicant status 2>/dev/null | grep -q 'wpa_state=COMPLETED'; then
-              splash_slot 2 "wifi: connected"
-          else
-              splash_slot 2 "wifi: NO link"
-          fi
-      fi
-      sleep 60
+      # --- battery + charger ---
+      cap=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null)
+      uv=$(cat /sys/class/power_supply/battery/voltage_now 2>/dev/null)
+      iu=$(cat /sys/class/power_supply/battery/current_now 2>/dev/null)
+      bst=$(cat /sys/class/power_supply/battery/status 2>/dev/null)
+      btp=$(cat /sys/class/power_supply/battery/temperature 2>/dev/null)
+      bat=$(awk -v c="$cap" -v u="$uv" -v i="$iu" -v s="$bst" -v t="$btp" 'BEGIN{if(c==""){print "bat: --";exit} st=(s=="Charging")?"Chg":(s=="Discharging")?"Dis":(s=="Full")?"Full":(s=="Not charging")?"NChg":"?"; printf "bat: %s%% %.2fV %+.0fmA %s %sC",c,u/1000000,i/1000,st,t}')
+      con=$(cat /sys/class/power_supply/mt6370_pmu_charger/online 2>/dev/null)
+      cty=$(cat /sys/class/power_supply/mt6370_pmu_charger/type 2>/dev/null)
+      # --- services ---
+      if [ "$DATA_OK" = 1 ]; then sl0="storage: /data ok"; else sl0="storage: /data MISSING"; fi
+      if pidof dropbear >/dev/null 2>&1; then sl1="ssh: up on :22"; else sl1="ssh: DOWN"; fi
+      if /sbin/wpa_cli -p /var/run/wpa_supplicant status 2>/dev/null | grep -q "wpa_state=COMPLETED"; then sl2="wifi: connected"; else sl2="wifi: NO link"; fi
+      if ip addr show tailscale0 2>/dev/null | grep -q "inet "; then sl3="tailnet: up"; elif [ "$n" -le 10 ]; then sl3="tailnet: starting"; else sl3="tailnet: down"; fi
+      case "$mic" in ''|*[!0-9]*) sl7="mic: ${mic:-?}" ;; *) sl7="mic: peak $mic" ;; esac
+      up=$(awk '{s=int($1); printf "%d:%02d", s/3600, (s%3600)/60}' /proc/uptime)
+      if [ "$con" = 1 ]; then sl9="up: $up chg: $cty"; else sl9="up: $up chg: off"; fi
+      /sbin/splash multi "$sl0" "$sl1" "$sl2" "$sl3" "$bat" "mem: ${mem}G/${memt}G" "$sl6" "$sl7" "btn: ${btn:-?} wh ${wheel}" "$sl9" 2>/dev/null
+      sleep 2
   done ) &
+fi
 
 klog "networking stage complete"
 

@@ -1,5 +1,5 @@
 /*
- * splash.c — startup screen for the Rabbit R1 base (r1base v4.5+).
+ * splash.c — startup/debug screen for the Rabbit R1 base (r1base v4.7+).
  *
  * Draws a boot-status screen on the panel via fbdev (/dev/fb0) and updates it
  * as init.sh stages complete. Deliberately a stateless one-shot renderer:
@@ -8,7 +8,9 @@
  *
  * Modes:
  *   splash boot [version]   backlight on, reset slots, draw the initial screen
- *   splash slot N TEXT...   set slot N (0..3), redraw
+ *   splash slot N TEXT...   set slot N (0..9), redraw
+ *   splash multi T0 T1 ...  set slots 0..N-1 and redraw in one go (the
+ *                           debug-screen poller uses this, one redraw/cycle)
  *   splash off              panel powerdown (FBIOBLANK 4) + backlight off
  *   splash shot [file]      dump the DISPLAYED page as PPM (P6) — the screenshot
  *                           mechanism; writes to `file` or stdout
@@ -83,7 +85,7 @@
 #define FB_BLANK_UNBLANK    0
 #define FB_BLANK_POWERDOWN  4
 
-#define NSLOTS    5
+#define NSLOTS    10
 #define SLOT_MAX  38          /* chars; 12 px font on 480 px = 40 cols, keep margin */
 #define TITLE     "RABBIT R1"
 
@@ -290,12 +292,12 @@ static int render(const char *version, const char slots[NSLOTS][SLOT_MAX + 1]) {
     if (version && version[0]) text_c(&d, &f, 124, version, 1, C_DIM);
     rect(&d, 40, 164, d.w - 80, 2, C_ACCENT);                /* divider */
 
-    uint32_t y = 200;
+    uint32_t y = 192;
     for (int i = 0; i < NSLOTS; i++) {
         const char *s = slots[i];
         if (s && s[0]) text(&d, &f, 48, y, s, 1, C_FG);
         else           text(&d, &f, 48, y, "...", 1, C_DIM);
-        y += 44;
+        y += 38;
     }
 
     /* show page 0 (ring position is irrelevant for a static screen) */
@@ -336,7 +338,7 @@ int main(int argc, char **argv) {
     }
     if (argc >= 3 && !strcmp(argv[1], "slot")) {
         long n = strtol(argv[2], NULL, 10);
-        if (n < 0 || n > NSLOTS - 1) { die("slot: index 0..3"); return 0; }
+        if (n < 0 || n > NSLOTS - 1) { die("slot: index 0..9"); return 0; }
         char text_buf[SLOT_MAX + 1];
         text_buf[0] = 0;
         for (int i = 3; i < argc; i++) {                      /* join argv[3..] */
@@ -349,6 +351,16 @@ int main(int argc, char **argv) {
         char state[NSLOTS + 1][SLOT_MAX + 1];
         state_load(state);
         snprintf(state[1 + n], SLOT_MAX + 1, "%s", text_buf);
+        state_save(state);
+        return render(state[0], (const char (*)[SLOT_MAX + 1])state + 1) == 0 ? 0 : 1;
+    }
+    if (argc >= 3 && !strcmp(argv[1], "multi")) {
+        char state[NSLOTS + 1][SLOT_MAX + 1];
+        state_load(state);
+        int count = argc - 2;
+        if (count > NSLOTS) count = NSLOTS;
+        for (int i = 0; i < count; i++)
+            snprintf(state[1 + i], SLOT_MAX + 1, "%s", argv[2 + i]);
         state_save(state);
         return render(state[0], (const char (*)[SLOT_MAX + 1])state + 1) == 0 ? 0 : 1;
     }
@@ -386,6 +398,6 @@ int main(int argc, char **argv) {
         fb_close(&d);
         return 0;
     }
-    fprintf(stderr, "usage: splash boot [version] | splash slot N TEXT | splash off | splash shot [file]\n");
+    fprintf(stderr, "usage: splash boot [version] | splash slot N TEXT | splash multi T0..T9 | splash off | splash shot [file]\n");
     return 0;
 }
