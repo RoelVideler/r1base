@@ -32,11 +32,11 @@ v4.7 turns it into a live **debug screen** (10 telemetry lines incl. mic level a
 
 | Item | State |
 |---|---|
-| Firmware | kernel `4.19.191-r1metal` build #754 (clang 23.1.3); **slot _a_ = v4.10 (active), slot _b_ = v4.9 (fallback, n-1)** — active alternates per A/B flash |
+| Firmware | kernel `4.19.191-r1metal` build #754 (clang 23.1.3); **slot _b_ = v4.11 (active), slot _a_ = v4.10 (fallback, n-1)** — active alternates per A/B flash |
 | Bootloader | unlocked (`verifiedbootstate=orange`) |
-| Slots | active _a_ (prio 15, marked) / fallback _b_ v4.9 (prio 14) — read `androidboot.slot_suffix` from `/proc/cmdline` for the live one. Pre-flash slot contents backed up on `/data` (sessions 11–16) |
-| Boot | v4.10 boots straight to network: auto-WiFi + SSH at boot, no USB needed; **startup screen on the panel from t≈0.75 s** |
-| Display | **debug screen live at 5 Hz (v4.10; version line reads "R1Base v4.10")** — 12 slots: storage/ssh/wifi(SSID)/tailnet, battery (%, V, mA, °C), mem, cpu%+load+temp, mic peak (1 Hz), accelerometer (verified), gyroscope (raw), button count + held state + wheel (resident `btnw`, instant vibration on press), uptime/charger; `mon fast` = one C line, zero awk; `splash multi` page-1 double buffer (tear-free); `splash shot` screenshots |
+| Slots | active _b_ (prio 15, marked) / fallback _a_ v4.10 (prio 14) — read `androidboot.slot_suffix` from `/proc/cmdline` for the live one. Pre-flash slot contents backed up on `/data` (sessions 11–17) |
+| Boot | v4.11 boots straight to network: auto-WiFi + SSH at boot, no USB needed; **startup screen on the panel from t≈0.75 s** |
+| Display | **debug screen live at 5 Hz (v4.11; version line reads "R1Base v4.11"; cpu% telemetry fixed — idle was double-counted, reading ~50% on an idle device)** — 12 slots: storage/ssh/wifi(SSID)/tailnet, battery (%, V, mA, °C), mem, cpu%+load+temp, mic peak (1 Hz), accelerometer (verified), gyroscope (raw), button count + held state + wheel (resident `btnw`, instant vibration on press), uptime/charger; `mon fast` = one C line, zero awk; `splash multi` page-1 double buffer (tear-free); `splash shot` screenshots |
 | Console | live CDC-ACM gadget; root shell `uid=0` (recovery-only now) |
 | SSH | **dropbear on `0.0.0.0:22`**; ed25519 host key persists on `/data`; 4 keys baked; interactive shells work (devpts baked in) |
 | Tailscale | **on tailnet as `r1` @ R1_TAILNET_IP** (tailscale0 /32); tailscaled 1.104.7 from `/data/tailscale/`, state on `/data`; supervised autostart |
@@ -88,6 +88,27 @@ skill `references/r1distro-build.md`.)
       gates the reboot, auto-restore on mismatch.
     - **Recovery floor unchanged:** r1metal on slot _a_ + stock backup; worst case = replug USB +
       `trig_flash.py`.
+
+## 2026-12-17 (session 17): the "50% CPU" was a telemetry bug — v4.11
+
+- **User report**: the debug screen showed cpu ~50–52% sustained; suspected a
+  pinned thread.
+- **Measurement** (3 s /proc/stat diff + per-process utime/stime diffs): the
+  device was really at ~4% busy (95.6% idle, ≈0.3 cores: the diagnostic's own
+  shell 5%, tailscaled 3.3%, poller shells ~3%). No pinned threads, no runaway.
+- **Root cause (mon fast's cpu%)**: `tot = u + n + s + i + idle + …` while
+  `idle = i + io` — the idle field `i` was counted twice, inflating tot by ≈ idle.
+  On an idle device that converges to exactly ~50% ((2·idle − idle) / 2·idle),
+  which is why the number looked pinned. True window deltas from the same
+  capture: 4–5% busy.
+- **Fix (v4.11)**: `tot = u + n + s + idle + irq + softirq + steal` (idle once).
+  Container check: idle 2 s window reads 0% (old code: ~50%). On device: screen
+  "cpu: 2%" vs raw diff 2.1% ✓.
+- **loadavg**: the screen's ld matches reality; after boot it climbs from ~0
+  toward the known ~12.7 vendor D-state equilibrium (11 sleeping MTK threads —
+  session 13). Not a fault.
+- Note: the device was on battery this session (~70%, −380 mA discharge while
+  doing ssh + the 5 Hz screen + tailscaled).
 
 ## 2026-12-17 (session 16): v4.10 — "R1Base" version prefix + camera swivel motor control verified
 
