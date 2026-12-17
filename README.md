@@ -110,7 +110,7 @@ Run the `work/` scripts from the repo root.
 On-device verified: console, WiFi auto-join, SSH + PTY, tailscale node persistence across
 reboots, and wireless A/B self-flash in **both** directions. Known quirks (plain `reboot`
 swallowed, WiFi MAC randomization, active-slot write protection) are documented in FINDINGS.
-v4.11 (live debug screen at 5 Hz, version line reads "R1Base v4.11"; cpu% telemetry bug fixed — idle was double-counted, reading ~50% on an idle device: 12 telemetry lines incl. battery V/mA, memory, CPU, mic, accelerometer, gyroscope, button count + instant vibration feedback; WiFi SSID; on-device screenshot mechanism; time sync, service supervision, persistent logging) is on-device verified The debug screen is UI: it is versioned on the **r1walkie** 0.x line (current: 0.1) and hosted in this image until the appliance takes over the UI.
+v4.12 (live debug screen at 5 Hz, version line reads "R1Base v4.12"; screen power policy: dim after 3 min idle / blank after 10 min, wake on any input, thresholds live in /data/r1distro/power.conf; CPU floors already at OPP minima — applied from the same file at boot: 12 telemetry lines incl. battery V/mA, memory, CPU, mic, accelerometer, gyroscope, button count + instant vibration feedback; WiFi SSID; on-device screenshot mechanism; time sync, service supervision, persistent logging) is on-device verified The debug screen is UI: it is versioned on the **r1walkie** 0.x line (current: 0.1) and hosted in this image until the appliance takes over the UI.
 (2026-12-14), including RTC survival across reboots.
 
 ## Companion repo

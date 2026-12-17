@@ -32,11 +32,11 @@ v4.7 turns it into a live **debug screen** (10 telemetry lines incl. mic level a
 
 | Item | State |
 |---|---|
-| Firmware | kernel `4.19.191-r1metal` build #754 (clang 23.1.3); **slot _b_ = v4.11 (active), slot _a_ = v4.10 (fallback, n-1)** — active alternates per A/B flash |
+| Firmware | kernel `4.19.191-r1metal` build #754 (clang 23.1.3); **slot _a_ = v4.12 (active), slot _b_ = v4.11 (fallback, n-1)** — active alternates per A/B flash |
 | Bootloader | unlocked (`verifiedbootstate=orange`) |
-| Slots | active _b_ (prio 15, marked) / fallback _a_ v4.10 (prio 14) — read `androidboot.slot_suffix` from `/proc/cmdline` for the live one. Pre-flash slot contents backed up on `/data` (sessions 11–17) |
-| Boot | v4.11 boots straight to network: auto-WiFi + SSH at boot, no USB needed; **startup screen on the panel from t≈0.75 s** |
-| Display | **debug screen live at 5 Hz (v4.11; version line reads "R1Base v4.11"; cpu% telemetry fixed — idle was double-counted, reading ~50% on an idle device)** — 12 slots: storage/ssh/wifi(SSID)/tailnet, battery (%, V, mA, °C), mem, cpu%+load+temp, mic peak (1 Hz), accelerometer (verified), gyroscope (raw), button count + held state + wheel (resident `btnw`, instant vibration on press), uptime/charger; `mon fast` = one C line, zero awk; `splash multi` page-1 double buffer (tear-free); `splash shot` screenshots |
+| Slots | active _a_ (prio 15, marked) / fallback _b_ v4.11 (prio 14) — read `androidboot.slot_suffix` from `/proc/cmdline` for the live one. Pre-flash slot contents backed up on `/data` (sessions 11–18) |
+| Boot | v4.12 boots straight to network: auto-WiFi + SSH at boot, no USB needed; **startup screen on the panel from t≈0.75 s** |
+| Display | **debug screen live at 5 Hz (v4.12; version line reads "R1Base v4.12"; screen power policy: dim 45/255 after 3 min idle, blank after 10 min, wake on any button/wheel/touch, thresholds live in /data/r1distro/power.conf)** — 12 slots: storage/ssh/wifi(SSID)/tailnet, battery (%, V, mA, °C), mem, cpu%+load+temp, mic peak (1 Hz), accelerometer (verified), gyroscope (raw), button count + held state + wheel (resident `btnw`, instant vibration on press), uptime/charger; `mon fast` = one C line, zero awk; `splash multi` page-1 double buffer (tear-free); `splash shot` screenshots |
 | Console | live CDC-ACM gadget; root shell `uid=0` (recovery-only now) |
 | SSH | **dropbear on `0.0.0.0:22`**; ed25519 host key persists on `/data`; 4 keys baked; interactive shells work (devpts baked in) |
 | Tailscale | **on tailnet as `r1` @ R1_TAILNET_IP** (tailscale0 /32); tailscaled 1.104.7 from `/data/tailscale/`, state on `/data`; supervised autostart |
@@ -88,6 +88,53 @@ skill `references/r1distro-build.md`.)
       gates the reboot, auto-restore on mismatch.
     - **Recovery floor unchanged:** r1metal on slot _a_ + stock backup; worst case = replug USB +
       `trig_flash.py`.
+
+## 2026-12-17 (session 18): v4.12 — screen power policy (r1walkie 0.2) + scheduler/power survey
+
+- **User ask (power saving)**: dim the screen after a few idle minutes (easy to
+  configure), blank later; lower the CPU floor keeping the ceiling; WiFi
+  power-save deferred until a USB-attached session; no core offlining.
+- **Scheduler/topology survey**: MT6765, 8× Cortex-A53 (part 0xd03) in TWO
+  frequency clusters — policy0 cpu0-3 900 MHz–2.2 GHz (capacity 1024), policy4
+  cpu4-7 400 MHz–1.6 GHz (capacity 705). CFS + PREEMPT 4.19.191, `schedutil`
+  governor on both policies; no per-policy EAS flag; no cgroups/task profiles;
+  cpuidle rgidle (~1 µs) + mcdi (~300 µs, deep, enabled). No user thread pinned
+  anywhere (only per-CPU kthreads); IRQs mostly unpinned (irq 5 → CPU2). Runtime
+  ceilings sit below the hardware max (1909/1244 vs 2200/1600 — a vendor boot
+  cap, left untouched).
+- **CPU floors**: both policies' `scaling_min_freq` were ALREADY at the OPP-table
+  minima (900000/400000) — nothing lower exists to set. v4.12 applies floors
+  from /data/r1distro/power.conf at boot anyway (future knob; kernel rejects
+  out-of-range values).
+- **v4.12 screen power policy (r1walkie 0.2)**: btnw now also watches the touch
+  panel (mtk-tpd, event3) and atomically stamps /tmp/input.act (CLOCK_MONOTONIC
+  seconds) on ANY event from ANY input device. The poller re-reads
+  /data/r1distro/power.conf every cycle (live edits): screen_dim_after=180,
+  screen_blank_after=600, screen_dim_level=45 (0 disables a stage). Idle ≥
+  dim_after → backlight 45; ≥ blank_after → backlight 0 AND telemetry+render
+  pause (standby = zero spawns) while the poller loop + btnw liveness check keep
+  running (btnw is the wake source). Any input → full brightness within ~200 ms.
+  Backlight: /sys/class/leds/lcd-backlight/brightness (0–255).
+- **Verified on device** (hot config dim=12 s / blank=30 s): wake-sim 45→255;
+  idle 14 s → 45; idle 32 s → 0; blanked: poll.cycle advancing (loop alive) +
+  splash.state mtime frozen (render paused); wake → 255 + render resumed
+  (poll.cycle +10 per 2 s = 5 Hz); defaults restored (180/600/45). All klog
+  transition lines present. Physical-button wake uses the same act mechanism as
+  the press counting (proven); user confirmation pending.
+- **Dark-episode resolution**: after the v4.12 flash reboot the device stayed
+  unreachable ~15 min (screen dark, no USB, no tailnet). NOT a v4.12 hang: the
+  successful boot's init log shows the new power block ran clean ("power.conf
+  seeded" + "cpu floors applied"), pstore empty (no panic captured), and every
+  service + tailnet came up ~10 s after boot. The device was off; USB insertion
+  (VBUS power-on) at 21:47 brought it back — it now charges (+260 mA, 49%).
+  Recovery path proven: USB CDC-ACM console (ttyGS0, init stage 4-5, before the
+  suspect code) gives an interactive shell even if init hangs later. Non-
+  deterministic (same slot booted fine afterwards) → hardware/PMIC/battery state
+  suspected, not software. Slot b (v4.11) fallback intact.
+- **Battery note**: idle draw on battery ≈ −350 mA is real; with the CPU side
+  already at its floors, the backlight + WiFi radio are the dominant loads —
+  dim/blank is the biggest standby lever so far. WiFi power-save remains the
+  next candidate (deferred to a USB-attached session, user's call).
 
 ## 2026-12-17 (session 17): the "50% CPU" was a telemetry bug — v4.11
 

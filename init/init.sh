@@ -20,7 +20,7 @@ export HOME=/root
 klog() { echo "[init] $*" > /dev/kmsg 2>/dev/null; }
 
 # distro version marker — queryable over SSH: cat /etc/r1distro-version
-echo "R1Base v4.11" > /etc/r1distro-version 2>/dev/null
+echo "R1Base v4.12" > /etc/r1distro-version 2>/dev/null
 
 # ---- 1. minimal pseudo-filesystems -------------------------------------------------
 mount -t proc   proc   /proc          2>/dev/null
@@ -165,6 +165,39 @@ else
     klog "WARNING: could not mount /data (mmcblk0p45) — running WITHOUT persistence"
 fi
 splash_slot 0 "$([ "$DATA_OK" = 1 ] && echo 'storage: /data ok' || echo 'storage: /data MISSING')"
+
+# 6a1b. power policy config (v4.12): screen dim/blank + CPU floors. Editable on
+# device — the screen policy is re-read every poller cycle (live), the CPU floors
+# apply at boot. Seeded once with defaults; user edits survive reboots (/data).
+PCONF="$R1D/power.conf"
+if [ "$DATA_OK" = 1 ] && [ ! -f "$PCONF" ]; then
+    cat > "$PCONF" <<'PCEOF'
+# /data/r1distro/power.conf — power policy (edit me).
+# Screen: seconds of no local input (button/wheel/touch). 0 disables that stage.
+# Any input wakes the screen (full brightness within ~200 ms).
+screen_dim_after=180
+screen_blank_after=600
+screen_dim_level=45
+# CPU frequency floors (kHz). These defaults ARE the OPP-table minima — the
+# floors cannot go lower; ceilings are untouched by this file. Applied at boot.
+cpu0_min_freq=900000
+cpu4_min_freq=400000
+PCEOF
+    klog "power: /data/r1distro/power.conf seeded with defaults"
+fi
+# apply CPU floors (kernel rejects out-of-range values; equal-to-current = no-op)
+if [ -r "$PCONF" ]; then
+    c0=""; c4=""
+    while IFS='=' read -r k v || [ -n "$k" ]; do
+        case "$k" in
+            cpu0_min_freq) v=${v%%[!0-9]*}; [ -n "$v" ] && c0=$v ;;
+            cpu4_min_freq) v=${v%%[!0-9]*}; [ -n "$v" ] && c4=$v ;;
+        esac
+    done < "$PCONF"
+    [ -n "$c0" ] && echo "$c0" > /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq 2>/dev/null
+    [ -n "$c4" ] && echo "$c4" > /sys/devices/system/cpu/cpufreq/policy4/scaling_min_freq 2>/dev/null
+    klog "power: cpu floors applied (policy0=${c0:-keep} policy4=${c4:-keep})"
+fi
 
 # 6a3. Time state (v4.4): the kernel already seeded the clock from rtc0 (CONFIG_RTC_HCTOSYS,
 # MT6397 PMIC RTC). Log what we got so boot skew is visible in kmsg even if NTP never runs;
@@ -346,46 +379,82 @@ if [ "$SPLASH" = 1 ]; then
     klog "btnw: button watcher started (press -> vibration)"
 fi
 if [ "$SPLASH" = 1 ]; then
-( n=0 sl2="wifi: connected"
+( n=0 sl2="wifi: connected" last_bl=255
+  BL=/sys/class/leds/lcd-backlight/brightness
+  BLMAX=255; read -r BLMAX < /sys/class/leds/lcd-backlight/max_brightness 2>/dev/null
   while true; do
       n=$((n+1))
       echo "$n" > /tmp/poll.cycle 2>/dev/null
-      if [ $((n % 5)) -eq 1 ]; then
-          ( /sbin/mon mic > /tmp/mon.mic.tmp 2>/dev/null && mv /tmp/mon.mic.tmp /tmp/mon.mic ) &
-          ws=$(/sbin/wpa_cli -p /var/run/wpa_supplicant status 2>/dev/null)
-          if printf '%s\n' "$ws" | grep -q "wpa_state=COMPLETED"; then
-              wssid=$(printf '%s\n' "$ws" | awk -F'"' '/^ssid=/{print $2; exit}')
-              [ -z "$wssid" ] && wssid=$(printf '%s\n' "$ws" | sed -n 's/^ssid=//p' | head -1)
-              if [ -n "$wssid" ]; then sl2="wifi: $wssid"; else sl2="wifi: connected"; fi
-          else
-              sl2="wifi: NO link"
-          fi
-          if [ $((n % 25)) -eq 1 ]; then
-              pidof btnw >/dev/null 2>&1 || { /sbin/btnw >/dev/null 2>&1 & klog "btnw: restarted"; }
+      # ---- screen power policy (v4.12, r1walkie 0.2): dim/blank on idle ----
+      # Activity = any button/wheel/touch (btnw stamps /tmp/input.act, monotonic s).
+      # Config is re-read every cycle (live edits); blank pauses telemetry+render
+      # (standby = zero spawns) but keeps this loop + the btnw liveness check alive
+      # — btnw is the wake source. Any input restores full brightness next cycle.
+      dim_a=180 blk_a=600 dim_l=45
+      if [ -r "$PCONF" ]; then
+          while IFS='=' read -r k v || [ -n "$k" ]; do
+              case "$k" in
+                  screen_dim_after)   v=${v%%[!0-9]*}; [ -n "$v" ] && dim_a=$v ;;
+                  screen_blank_after) v=${v%%[!0-9]*}; [ -n "$v" ] && blk_a=$v ;;
+                  screen_dim_level)   v=${v%%[!0-9]*}; [ -n "$v" ] && dim_l=$v ;;
+              esac
+          done < "$PCONF"
+      fi
+      read -r up_s _ < /proc/uptime 2>/dev/null || up_s=0
+      up_s=${up_s%%.*}; [ -n "$up_s" ] || up_s=0
+      act=""; read -r act < /tmp/input.act 2>/dev/null
+      case "$act" in ''|*[!0-9]*) act=$up_s ;; esac    # missing/garbage = activity now
+      idle_s=$((up_s - act)); [ "$idle_s" -ge 0 ] || idle_s=0
+      if [ "$blk_a" -gt 0 ] && [ "$idle_s" -ge "$blk_a" ]; then want=0
+      elif [ "$dim_a" -gt 0 ] && [ "$idle_s" -ge "$dim_a" ]; then want=$dim_l
+      else want=$BLMAX; fi
+      if [ "$want" != "$last_bl" ]; then
+          if echo "$want" > "$BL" 2>/dev/null; then
+              last_bl=$want
+              if [ "$want" = 0 ]; then klog "screen: blanked (idle ${idle_s}s)"
+              else klog "screen: backlight -> $want (idle ${idle_s}s)"; fi
           fi
       fi
-      set -- $(/sbin/mon fast 2>/dev/null)
-      [ $# -ge 18 ] || set -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- --
-      mic=$1 acc=$2 gyro=$3 bat=$4 batv=$5 batma=$6 batst=$7 batc=$8 chg=$9 mem=${10} memt=${11} cpu=${12} ld=${13} tp=${14} up=${15} stor=${16} sshst=${17} tsst=${18}
-      [ "$stor" = ok ] && sl0="storage: /data ok" || sl0="storage: /data MISSING"
-      [ "$sshst" = up ] && sl1="ssh: up on :22" || sl1="ssh: DOWN"
-      case "$tsst" in
-          up) sl3="tailnet: up" ;;
-          *)  if [ "$n" -le 10 ]; then sl3="tailnet: starting"; else sl3="tailnet: down"; fi ;;
-      esac
-      sl4="bat: $bat $batv $batma $batst $batc"
-      sl5="mem: ${mem}G/${memt}G"
-      [ "$tp" = "--" ] && sl6="cpu: ${cpu}% ld ${ld}" || sl6="cpu: ${cpu}% ld ${ld} ${tp}C"
-      case "$mic" in
-          ''|--|busy|err) if [ -n "$mic" ]; then sl7="mic: $mic"; else sl7="mic: --"; fi ;;
-          *) sl7="mic: peak $mic" ;;
-      esac
-      case "$acc"  in --*) sl8="acc: --"  ;; *) sl8="acc: ${acc//:/ }"  ;; esac
-      case "$gyro" in --*) sl9="gyro: --" ;; *) sl9="gyro: ${gyro//:/ }" ;; esac
-      read bpress bheld bwh < /tmp/btn.state 2>/dev/null || { bpress=0 bheld=up bwh=0; }
-      sl10="btn: ${bpress}x ${bheld} wh ${bwh}"
-      [ "$chg" = off ] && sl11="up: $up chg: off" || sl11="up: $up chg: $chg"
-      /sbin/splash multi "$sl0" "$sl1" "$sl2" "$sl3" "$sl4" "$sl5" "$sl6" "$sl7" "$sl8" "$sl9" "$sl10" "$sl11" 2>/dev/null
+      # btnw liveness — must survive blanking (it is the wake source)
+      if [ $((n % 25)) -eq 1 ]; then
+          pidof btnw >/dev/null 2>&1 || { /sbin/btnw >/dev/null 2>&1 & klog "btnw: restarted"; }
+      fi
+      # ---- telemetry + render (paused while blanked) ----
+      if [ "$want" != 0 ]; then
+          if [ $((n % 5)) -eq 1 ]; then
+              ( /sbin/mon mic > /tmp/mon.mic.tmp 2>/dev/null && mv /tmp/mon.mic.tmp /tmp/mon.mic ) &
+              ws=$(/sbin/wpa_cli -p /var/run/wpa_supplicant status 2>/dev/null)
+              if printf '%s\n' "$ws" | grep -q "wpa_state=COMPLETED"; then
+                  wssid=$(printf '%s\n' "$ws" | awk -F'"' '/^ssid=/{print $2; exit}')
+                  [ -z "$wssid" ] && wssid=$(printf '%s\n' "$ws" | sed -n 's/^ssid=//p' | head -1)
+                  if [ -n "$wssid" ]; then sl2="wifi: $wssid"; else sl2="wifi: connected"; fi
+              else
+                  sl2="wifi: NO link"
+              fi
+          fi
+          set -- $(/sbin/mon fast 2>/dev/null)
+          [ $# -ge 18 ] || set -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- --
+          mic=$1 acc=$2 gyro=$3 bat=$4 batv=$5 batma=$6 batst=$7 batc=$8 chg=$9 mem=${10} memt=${11} cpu=${12} ld=${13} tp=${14} up=${15} stor=${16} sshst=${17} tsst=${18}
+          [ "$stor" = ok ] && sl0="storage: /data ok" || sl0="storage: /data MISSING"
+          [ "$sshst" = up ] && sl1="ssh: up on :22" || sl1="ssh: DOWN"
+          case "$tsst" in
+              up) sl3="tailnet: up" ;;
+              *)  if [ "$n" -le 10 ]; then sl3="tailnet: starting"; else sl3="tailnet: down"; fi ;;
+          esac
+          sl4="bat: $bat $batv $batma $batst $batc"
+          sl5="mem: ${mem}G/${memt}G"
+          [ "$tp" = "--" ] && sl6="cpu: ${cpu}% ld ${ld}" || sl6="cpu: ${cpu}% ld ${ld} ${tp}C"
+          case "$mic" in
+              ''|--|busy|err) if [ -n "$mic" ]; then sl7="mic: $mic"; else sl7="mic: --"; fi ;;
+              *) sl7="mic: peak $mic" ;;
+          esac
+          case "$acc"  in --*) sl8="acc: --"  ;; *) sl8="acc: ${acc//:/ }"  ;; esac
+          case "$gyro" in --*) sl9="gyro: --" ;; *) sl9="gyro: ${gyro//:/ }" ;; esac
+          read bpress bheld bwh < /tmp/btn.state 2>/dev/null || { bpress=0 bheld=up bwh=0; }
+          sl10="btn: ${bpress}x ${bheld} wh ${bwh}"
+          [ "$chg" = off ] && sl11="up: $up chg: off" || sl11="up: $up chg: $chg"
+          /sbin/splash multi "$sl0" "$sl1" "$sl2" "$sl3" "$sl4" "$sl5" "$sl6" "$sl7" "$sl8" "$sl9" "$sl10" "$sl11" 2>/dev/null
+      fi
       sleep 0.15
   done ) &
 fi

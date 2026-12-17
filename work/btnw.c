@@ -1,4 +1,4 @@
-/* btnw.c — Rabbit R1 resident button watcher (v4.9).
+/* btnw.c — Rabbit R1 resident button watcher (v4.12).
  *
  * Holds the evdev fds open forever, so the kernel buffers every input event
  * and no press is ever dropped (the old one-shot design lost presses that
@@ -6,6 +6,12 @@
  * vibration pulse and publishes state for the debug screen:
  *
  *   /tmp/btn.state  =  "<count> <held|up> <wheel>"   (atomic tmp+rename)
+ *
+ * v4.12: also watches the touch panel (mtk-tpd) and stamps /tmp/input.act
+ * (CLOCK_MONOTONIC seconds, atomic) on ANY event from ANY input device —
+ * the poller's screen power policy (dim/blank on idle) reads it as the
+ * last-user-activity timestamp. Buttons/wheel keep their own counting below;
+ * touch only counts as activity. A restart re-stamps activity (screen wakes).
  *
  * The two duplicate KEY_POWER reporters (mtk-kpd, mtk-pmic-keys) are deduped
  * with a 100 ms window. Wheel = KEY_UP/KEY_DOWN press edges (och1970),
@@ -29,6 +35,7 @@
 #include <linux/input.h>
 
 #define STATE_PATH   "/tmp/btn.state"
+#define ACT_PATH     "/tmp/input.act"
 #define VIB_BRIGHT   "/sys/class/leds/vibrator/brightness"
 #define VIB_DURATION "/sys/class/leds/vibrator/duration"
 #define VIB_ACTIVATE "/sys/class/leds/vibrator/activate"
@@ -43,9 +50,10 @@ static int key_down(const unsigned long *bits, int key) {
 
 static int btn_fds[4], n_btn = 0;
 static int wheel_fd = -1;
+static int touch_fd = -1;
 
 static void scan_input(void) {
-    for (int i = 0; i < 8 && (n_btn < 4 || wheel_fd < 0); i++) {
+    for (int i = 0; i < 8 && (n_btn < 4 || wheel_fd < 0 || touch_fd < 0); i++) {
         char path[32], name[64];
         snprintf(path, sizeof path, "/dev/input/event%d", i);
         int fd = open(path, O_RDONLY | O_NONBLOCK);
@@ -56,6 +64,8 @@ static void scan_input(void) {
             if (n_btn < 4) btn_fds[n_btn++] = fd; else close(fd);
         } else if (strstr(name, "och1970")) {
             if (wheel_fd < 0) wheel_fd = fd; else close(fd);
+        } else if (strstr(name, "tpd")) {
+            if (touch_fd < 0) touch_fd = fd; else close(fd);
         } else {
             close(fd);
         }
@@ -83,6 +93,18 @@ static long now_ms(void) {
     return (long)ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
 }
 
+/* last-user-activity stamp for the screen power policy: monotonic seconds,
+ * written atomically so the poller never sees a torn value */
+static void note_activity(void) {
+    char tmp[64];
+    snprintf(tmp, sizeof tmp, "%s.tmp", ACT_PATH);
+    FILE *fp = fopen(tmp, "w");
+    if (!fp) return;
+    fprintf(fp, "%ld\n", (long)now_ms() / 1000L);
+    fclose(fp);
+    rename(tmp, ACT_PATH);
+}
+
 static void write_state(int count, int held, int wheel) {
     char tmp[64], val[64];
     snprintf(val, sizeof val, "%d %s %d\n", count, held ? "down" : "up", wheel);
@@ -106,18 +128,22 @@ static void read_state(int *count, int *wheel) {
 
 int main(void) {
     scan_input();
-    int nf = n_btn + (wheel_fd >= 0 ? 1 : 0);
+    int nf = n_btn + (wheel_fd >= 0 ? 1 : 0) + (touch_fd >= 0 ? 1 : 0);
     if (nf == 0) {
         fprintf(stderr, "btnw: no input devices found\n");
         return 1;                       /* the poller's liveness check retries */
     }
     struct pollfd pfd[8];
-    for (int i = 0; i < n_btn; i++) { pfd[i].fd = btn_fds[i]; pfd[i].events = POLLIN; }
-    if (wheel_fd >= 0) { pfd[n_btn].fd = wheel_fd; pfd[n_btn].events = POLLIN; }
+    int np = 0;
+    for (int i = 0; i < n_btn; i++) { pfd[np].fd = btn_fds[i]; pfd[np].events = POLLIN; np++; }
+    if (wheel_fd >= 0) { pfd[np].fd = wheel_fd; pfd[np].events = POLLIN; np++; }
+    if (touch_fd >= 0) { pfd[np].fd = touch_fd; pfd[np].events = POLLIN; np++; }
+    nf = np;
 
     int count = 0, wheel = 0, held = 0;
     read_state(&count, &wheel);         /* restarts continue the counters */
     write_state(count, held, wheel);
+    note_activity();                    /* startup = activity (screen stays awake) */
 
     long last_press = -1000;
     unsigned long keys[64];
@@ -133,6 +159,7 @@ int main(void) {
             struct input_event ev;
             while (read(pfd[i].fd, &ev, sizeof ev) == (ssize_t)sizeof ev) {
                 touched = 1;
+                note_activity();        /* any event on any device = user activity */
                 if (ev.type != EV_KEY) continue;
                 if (ev.value == 1) {                       /* press */
                     if (ev.code == KEY_POWER) {
