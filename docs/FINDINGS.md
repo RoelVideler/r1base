@@ -131,6 +131,11 @@ skill `references/r1distro-build.md`.)
      (8 chars + NUL). → batst[16].
 - **Flashed twice** so both slots ended on the fixed build: b active, a
   fallback; /data backups intact.
+- **Versioning correction (user, same day):** the 4.x line belongs to r1base only —
+  **the UI belongs to r1walkie and counts on 0.x**. The debug screen is UI → its feature
+  line is **r1walkie 0.1** (first UI version), code temporarily hosted in r1base's ramdisk
+  (base-side debug channel, works without the appliance); the base image stays v4.9.
+  UI code ownership moves to r1walkie when the appliance takes over the UI.
 
 ## 2026-12-17 (session 14): debug screen round 2 — sensors, motor, button fix (v4.8)
 
