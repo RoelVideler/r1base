@@ -20,7 +20,7 @@ export HOME=/root
 klog() { echo "[init] $*" > /dev/kmsg 2>/dev/null; }
 
 # distro version marker — queryable over SSH: cat /etc/r1distro-version
-echo "v4.8" > /etc/r1distro-version 2>/dev/null
+echo "v4.9" > /etc/r1distro-version 2>/dev/null
 
 # ---- 1. minimal pseudo-filesystems -------------------------------------------------
 mount -t proc   proc   /proc          2>/dev/null
@@ -333,64 +333,60 @@ else
     splash_slot 3 "tailnet: not installed"
 fi
 
-# 6g2. status poller (v4.8): DEBUG SCREEN — live telemetry every ~2.1 s.
-# mic + accel/gyro + button/wheel from /sbin/mon (it holds the evdev fds open
-# ~1.9 s of each cycle so presses are buffered, not missed, and each counted
-# press fires a vibration pulse); everything else is /proc + sysfs in shell;
-# one `splash multi` redraw. Gated on SPLASH; the boot never waits on it.
+# 6g2. status poller (v4.9): DEBUG SCREEN at 5 Hz.
+# Fast tier: `mon fast` reads ALL cheap telemetry in C as one pre-formatted
+# line (no awk, no subshells) + one `splash multi` = two spawns per cycle.
+# Slow tier (~1 Hz): mic measured in the background (a measurement takes
+# ~300 ms), wifi state via wpa_cli (now showing the SSID). Buttons are btnw's
+# job — a tiny resident watcher holding the evdev fds open forever (never
+# misses a press, vibrates on press, publishes /tmp/btn.state); restarted
+# here if it dies.
 if [ "$SPLASH" = 1 ]; then
-( prev_idle=0 prev_tot=0 wheel=0 presses=0 n=0 tcpu=""
-  for z in /sys/class/thermal/thermal_zone*; do
-      [ "$(cat "$z/type" 2>/dev/null)" = "mtktscpu" ] && tcpu="$z"
-  done
+    /sbin/btnw >/dev/null 2>&1 &
+    klog "btnw: button watcher started (press -> vibration)"
+fi
+if [ "$SPLASH" = 1 ]; then
+( n=0 sl2="wifi: connected"
   while true; do
       n=$((n+1))
-      mo=$(/sbin/mon 1900 2>/dev/null)
-      mic=$(printf '%s\n' "$mo" | awk '$1=="mic"{print $2}')
-      acc=$(printf '%s\n' "$mo" | awk '$1=="acc"{print $2, $3, $4}')
-      gyro=$(printf '%s\n' "$mo" | awk '$1=="gyro"{print $2, $3, $4}')
-      bp=$(printf '%s\n' "$mo" | awk '$1=="btnpress"{print $2}')
-      btn=$(printf '%s\n' "$mo" | awk '$1=="btn"{print $2}')
-      wh=$(printf '%s\n' "$mo" | awk '$1=="wheel"{print $2}')
-      presses=$((presses + ${bp:-0}))
-      case "$wh" in
-          +[0-9]*) wheel=$((wheel + ${wh#?})) ;;
-          -[0-9]*) wheel=$((wheel - ${wh#?})) ;;
-          *)       wheel=$((wheel + 0)) ;;
-      esac
-      case "$acc"  in ''|--*) sl8="acc: --"  ;; *) sl8="acc: $acc"  ;; esac
-      case "$gyro" in ''|--*) sl9="gyro: --" ;; *) sl9="gyro: $gyro" ;; esac
-      case "$mic"  in ''|*[!0-9]*) sl7="mic: ${mic:-?}" ;; *) sl7="mic: peak $mic" ;; esac
-      # --- memory / cpu / temperature ---
-      mem=$(awk '/^MemAvailable/{printf "%.1f", $2/1048576}' /proc/meminfo)
-      memt=$(awk '/^MemTotal/{printf "%.1f", $2/1048576}' /proc/meminfo)
-      cs=$(awk -v pi="$prev_idle" -v pt="$prev_tot" 'NR==1{i=$5+$6;t=$2+$3+$4+$5+$6+$7+$8+$9;p="--";if(pt>0&&t>=pt&&i>=pi){d=t-pt;di=i-pi;if(d>0)p=int((d-di)*100/d)}print p,i,t}' /proc/stat)
-      set -- $cs; cpu=$1; prev_idle=$2; prev_tot=$3
-      ld=$(cut -d" " -f1 /proc/loadavg)
-      if [ -n "$tcpu" ]; then
-          tp=$(awk '{printf "%.1f", $1/1000}' "$tcpu/temp" 2>/dev/null)
-          sl6="cpu: ${cpu}% ld ${ld} ${tp}C"
-      else
-          sl6="cpu: ${cpu}% ld ${ld}"
+      echo "$n" > /tmp/poll.cycle 2>/dev/null
+      if [ $((n % 5)) -eq 1 ]; then
+          ( /sbin/mon mic > /tmp/mon.mic.tmp 2>/dev/null && mv /tmp/mon.mic.tmp /tmp/mon.mic ) &
+          ws=$(/sbin/wpa_cli -p /var/run/wpa_supplicant status 2>/dev/null)
+          if printf '%s\n' "$ws" | grep -q "wpa_state=COMPLETED"; then
+              wssid=$(printf '%s\n' "$ws" | awk -F'"' '/^ssid=/{print $2; exit}')
+              [ -z "$wssid" ] && wssid=$(printf '%s\n' "$ws" | sed -n 's/^ssid=//p' | head -1)
+              if [ -n "$wssid" ]; then sl2="wifi: $wssid"; else sl2="wifi: connected"; fi
+          else
+              sl2="wifi: NO link"
+          fi
+          if [ $((n % 25)) -eq 1 ]; then
+              pidof btnw >/dev/null 2>&1 || { /sbin/btnw >/dev/null 2>&1 & klog "btnw: restarted"; }
+          fi
       fi
-      # --- battery + charger ---
-      cap=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null)
-      uv=$(cat /sys/class/power_supply/battery/voltage_now 2>/dev/null)
-      iu=$(cat /sys/class/power_supply/battery/current_now 2>/dev/null)
-      bst=$(cat /sys/class/power_supply/battery/status 2>/dev/null)
-      btp=$(cat /sys/class/power_supply/battery/temperature 2>/dev/null)
-      bat=$(awk -v c="$cap" -v u="$uv" -v i="$iu" -v s="$bst" -v t="$btp" 'BEGIN{if(c==""){print "bat: --";exit} st=(s=="Charging")?"Chg":(s=="Discharging")?"Dis":(s=="Full")?"Full":(s=="Not charging")?"NChg":"?"; printf "bat: %s%% %.2fV %+.0fmA %s %sC",c,u/1000000,i/1000,st,t}')
-      con=$(cat /sys/class/power_supply/mt6370_pmu_charger/online 2>/dev/null)
-      cty=$(cat /sys/class/power_supply/mt6370_pmu_charger/type 2>/dev/null)
-      # --- services ---
-      if [ "$DATA_OK" = 1 ]; then sl0="storage: /data ok"; else sl0="storage: /data MISSING"; fi
-      if pidof dropbear >/dev/null 2>&1; then sl1="ssh: up on :22"; else sl1="ssh: DOWN"; fi
-      if /sbin/wpa_cli -p /var/run/wpa_supplicant status 2>/dev/null | grep -q "wpa_state=COMPLETED"; then sl2="wifi: connected"; else sl2="wifi: NO link"; fi
-      if ip addr show tailscale0 2>/dev/null | grep -q "inet "; then sl3="tailnet: up"; elif [ "$n" -le 10 ]; then sl3="tailnet: starting"; else sl3="tailnet: down"; fi
-      up=$(awk '{s=int($1); printf "%d:%02d", s/3600, (s%3600)/60}' /proc/uptime)
-      if [ "$con" = 1 ]; then sl11="up: $up chg: $cty"; else sl11="up: $up chg: off"; fi
-      /sbin/splash multi "$sl0" "$sl1" "$sl2" "$sl3" "$bat" "mem: ${mem}G/${memt}G" "$sl6" "$sl7" "$sl8" "$sl9" "btn: ${presses}x ${btn:-?} wh ${wheel}" "$sl11" 2>/dev/null
-      sleep 0.1
+      set -- $(/sbin/mon fast 2>/dev/null)
+      [ $# -ge 18 ] || set -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- --
+      mic=$1 acc=$2 gyro=$3 bat=$4 batv=$5 batma=$6 batst=$7 batc=$8 chg=$9 mem=${10} memt=${11} cpu=${12} ld=${13} tp=${14} up=${15} stor=${16} sshst=${17} tsst=${18}
+      [ "$stor" = ok ] && sl0="storage: /data ok" || sl0="storage: /data MISSING"
+      [ "$sshst" = up ] && sl1="ssh: up on :22" || sl1="ssh: DOWN"
+      case "$tsst" in
+          up) sl3="tailnet: up" ;;
+          *)  if [ "$n" -le 10 ]; then sl3="tailnet: starting"; else sl3="tailnet: down"; fi ;;
+      esac
+      sl4="bat: $bat $batv $batma $batst $batc"
+      sl5="mem: ${mem}G/${memt}G"
+      [ "$tp" = "--" ] && sl6="cpu: ${cpu}% ld ${ld}" || sl6="cpu: ${cpu}% ld ${ld} ${tp}C"
+      case "$mic" in
+          ''|--|busy|err) if [ -n "$mic" ]; then sl7="mic: $mic"; else sl7="mic: --"; fi ;;
+          *) sl7="mic: peak $mic" ;;
+      esac
+      case "$acc"  in --*) sl8="acc: --"  ;; *) sl8="acc: ${acc//:/ }"  ;; esac
+      case "$gyro" in --*) sl9="gyro: --" ;; *) sl9="gyro: ${gyro//:/ }" ;; esac
+      read bpress bheld bwh < /tmp/btn.state 2>/dev/null || { bpress=0 bheld=up bwh=0; }
+      sl10="btn: ${bpress}x ${bheld} wh ${bwh}"
+      [ "$chg" = off ] && sl11="up: $up chg: off" || sl11="up: $up chg: $chg"
+      /sbin/splash multi "$sl0" "$sl1" "$sl2" "$sl3" "$sl4" "$sl5" "$sl6" "$sl7" "$sl8" "$sl9" "$sl10" "$sl11" 2>/dev/null
+      sleep 0.15
   done ) &
 fi
 

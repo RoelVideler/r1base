@@ -187,6 +187,7 @@ static uint32_t font_glyph(const struct font *f, unsigned char c) {
 struct fbdev {
     int fd;
     void *map;
+    void *draw;        /* page being drawn into (fb_open: = map; render: ring page 1) */
     size_t len;
     uint32_t w, h, line_bytes;
     struct fbvarinfo var;
@@ -212,6 +213,7 @@ static int fb_open(struct fbdev *d) {
     }
     d->map = mmap(NULL, d->len, PROT_READ | PROT_WRITE, MAP_SHARED, d->fd, 0);
     if (d->map == MAP_FAILED) { perror("mmap fb"); close(d->fd); return -1; }
+    d->draw = d->map;
     return 0;
 }
 static void fb_close(struct fbdev *d) {
@@ -222,7 +224,7 @@ static void fb_close(struct fbdev *d) {
 /* ---------------------------------------------------------------- draw ---- */
 static void px(struct fbdev *d, uint32_t x, uint32_t y, uint32_t c) {
     if (x >= d->w || y >= d->h) return;
-    ((uint32_t *)d->map)[(size_t)y * d->line_bytes / 4 + x] = c;
+    ((uint32_t *)d->draw)[(size_t)y * d->line_bytes / 4 + x] = c;
 }
 static void rect(struct fbdev *d, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t c) {
     for (uint32_t yy = y; yy < y + h && yy < d->h; yy++)
@@ -279,10 +281,19 @@ static int render(const char *version, const char slots[NSLOTS][SLOT_MAX + 1]) {
     C_BG = pack(0x0E, 0x11, 0x16); C_FG = pack(0xE8, 0xE6, 0xE1);
     C_ACCENT = pack(0xFF, 0x7A, 0x1A); C_DIM = pack(0x5A, 0x62, 0x6E);
 
-    uint32_t page = (uint32_t)d.line_bytes * d.h;           /* one visible page */
-    memset(d.map, 0, page);
+    /* Draw to the ring's SECOND page and pan to it: at a 5 Hz refresh the
+     * displayed page must never be cleared-then-redrawn (that would flash).
+     * Fall back to page 0 when the ring has no spare page. */
+    size_t page_bytes = (size_t)d.line_bytes * d.h;
+    uint32_t pan_y = 0;
+    if (d.len >= page_bytes * 2) {
+        d.draw = (uint8_t *)d.map + page_bytes;
+        pan_y = d.h;
+    }
+    uint32_t page = (uint32_t)page_bytes;                   /* one visible page */
+    memset(d.draw, 0, page);
     /* paint background (pixel 0 would be transparent-black; fill explicitly) */
-    uint32_t *p = d.map;
+    uint32_t *p = (uint32_t *)d.draw;
     for (size_t i = 0; i < page / 4; i++) p[i] = C_BG;
 
     rect(&d, 0, 0, d.w, 8, C_ACCENT);                        /* top bar */
@@ -300,8 +311,8 @@ static int render(const char *version, const char slots[NSLOTS][SLOT_MAX + 1]) {
         y += 34;
     }
 
-    /* show page 0 (ring position is irrelevant for a static screen) */
-    d.var.xoffset = 0; d.var.yoffset = 0;
+    /* flip to the page we just drew */
+    d.var.xoffset = 0; d.var.yoffset = pan_y;
     if (ioctl(d.fd, FBIOPAN_DISPLAY, &d.var) < 0) perror("splash: FBIOPAN_DISPLAY");
     fb_close(&d);
     return 0;

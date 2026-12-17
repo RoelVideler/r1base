@@ -1,6 +1,6 @@
 # Rabbit R1 — Project Findings & State
 
-_Updated 2026-12-17 (session 14: **v4.8 — debug screen round 2: accelerometer verified live (gravity z≈9820 mm/s² upright), gyroscope slot raw-but-unverified, button edge detection fixed (6 user presses + 5 wheel edges caught), vibration motor found and coupled to presses (2.3–3.2 V LDO, brightness = amplitude).**)_
+_Updated 2026-12-17 (session 15: **v4.9 — debug screen at 5 Hz (mon-fast C telemetry + resident btnw button watcher + page-1 double buffer), mic at 1 Hz, WiFi SSID on screen, iPhone hotspot added to the WiFi list on-device; three bugs found and fixed, one via arm64-docker iteration without a flash cycle.)_
 
 **Project goal (user-stated, 2026-12-13):** the R1 becomes a **walkie-talkie terminal for Hermes Agent** —
 voice I/O (mic / speaker / button / LED / screen) on the device; the brain (STT/TTS/LLM) stays on the Mac
@@ -32,11 +32,11 @@ v4.7 turns it into a live **debug screen** (10 telemetry lines incl. mic level a
 
 | Item | State |
 |---|---|
-| Firmware | kernel `4.19.191-r1metal` build #754 (clang 23.1.3); **slot _b_ = v4.8 (active), slot _a_ = v4.7 (fallback)** — active alternates per A/B flash |
+| Firmware | kernel `4.19.191-r1metal` build #754 (clang 23.1.3); **slot _b_ = v4.9 (active), slot _a_ = v4.9 (fallback)** — both slots on the fixed build — active alternates per A/B flash |
 | Bootloader | unlocked (`verifiedbootstate=orange`) |
-| Slots | active _b_ (prio 15, marked) / fallback _a_ v4.7 (prio 14) — read `androidboot.slot_suffix` from `/proc/cmdline` for the live one. Pre-flash slot contents backed up on `/data` (sessions 11–14) |
-| Boot | v4.8 boots straight to network: auto-WiFi + SSH at boot, no USB needed; **startup screen on the panel from t≈0.75 s** |
-| Display | **debug screen live (v4.8)** — 12 slots refreshed every ~2.1 s: storage/ssh/wifi/tailnet, battery (%, V, mA, °C), mem, cpu%+load+temp, mic peak, **accelerometer (verified)**, gyroscope (raw, unverified), button press count + held state + wheel, uptime/charger; `mon` holds evdev open ~1.9 s/cycle (no missed presses), fires a vibration pulse per press; `splash multi` redraws; `splash shot` screenshots |
+| Slots | active _b_ (prio 15, marked) / fallback _a_ v4.9 (prio 14) — read `androidboot.slot_suffix` from `/proc/cmdline` for the live one. Pre-flash slot contents backed up on `/data` (sessions 11–15) |
+| Boot | v4.9 boots straight to network: auto-WiFi + SSH at boot, no USB needed; **startup screen on the panel from t≈0.75 s** |
+| Display | **debug screen live at 5 Hz (v4.9)** — 12 slots: storage/ssh/wifi(SSID)/tailnet, battery (%, V, mA, °C), mem, cpu%+load+temp, mic peak (1 Hz), accelerometer (verified), gyroscope (raw), button count + held state + wheel (resident `btnw`, instant vibration on press), uptime/charger; `mon fast` = one C line, zero awk; `splash multi` page-1 double buffer (tear-free); `splash shot` screenshots |
 | Console | live CDC-ACM gadget; root shell `uid=0` (recovery-only now) |
 | SSH | **dropbear on `0.0.0.0:22`**; ed25519 host key persists on `/data`; 4 keys baked; interactive shells work (devpts baked in) |
 | Tailscale | **on tailnet as `r1` @ R1_TAILNET_IP** (tailscale0 /32); tailscaled 1.104.7 from `/data/tailscale/`, state on `/data`; supervised autostart |
@@ -88,6 +88,49 @@ skill `references/r1distro-build.md`.)
       gates the reboot, auto-restore on mismatch.
     - **Recovery floor unchanged:** r1metal on slot _a_ + stock backup; worst case = replug USB +
       `trig_flash.py`.
+
+## 2026-12-17 (session 15): v4.9 — 5 Hz debug screen + iPhone hotspot in WiFi list
+
+- **User request**: update rate 5 Hz; add the iPhone hotspot ('YOUR_HOTSPOT_SSID',
+  same password as the home SSID) to the WiFi list.
+- **5 Hz architecture** (the old ~2.1 s cycle could not shrink 10×):
+  - `mon fast` — ALL cheap telemetry read in C as ONE pre-formatted 18-token
+    line (mic from file, acc/gyro latest hub records, battery/charger, mem,
+    CPU% delta, load, temp, uptime, /data, dropbear via /proc scan, tailscale0
+    via getifaddrs). Poller: `set -- $(mon fast)` → zero awk, zero subshells.
+    Two spawns per cycle (mon + splash) instead of ~15.
+  - `mon mic` — slow tier ~1 Hz in the background (a measurement physically
+    takes ~300 ms; 1 Hz is plenty for a level display).
+  - **`btnw` — first resident base helper**: holds the evdev fds open forever
+    (the kernel buffers every event — no press ever missed), counts KEY_POWER
+    presses (100 ms dedupe across the duplicate reporters), tracks held state +
+    wheel edges, fires the vibration pulse immediately on press, publishes
+    /tmp/btn.state atomically (tmp+rename); the poller restarts it if it dies
+    (pidof check every ~5 s). Replaces mon's evdev watch entirely.
+  - **splash page-1 double buffer**: render draws to ring page 1 and pans to
+    it — at 5 Hz the displayed page is never cleared-then-redrawn (no flash).
+    Falls back to page 0 if the ring has no spare page.
+  - **wifi slot now shows the SSID** (wpa_cli status, slow tier).
+- **Verified**: poll cycle counter → exactly 5 Hz; acc z≈10053 upright
+  (gravity); mic 1 Hz; btnw resident; both WiFi networks registered; capture
+  clean (12 lines, nothing clipped).
+- **iPhone hotspot added**: /data/r1distro/wifi.conf gained a second network
+  block (the hotspot SSID, same PSK) — transformed entirely on-device; the
+  password never left the device and never entered docs/repo/chat. Home SSID
+  stays first (preference); the hotspot joins when in range. Backup:
+  /data/r1distro/wifi.conf.bak. `wpa_cli reconfigure` applied live.
+- **Three bugs found and fixed this session** (all in the first v4.9 build):
+  1. `mon fast` segfaulted (rc=139): the CPU block reassigned `f` to
+     /tmp/mon.cpu, closed it, then the trailing `if (f) fclose(f)` closed the
+     same FILE* again — double-close use-after-free. Located with stage
+     markers; **the fix was iterated in an ephemeral arm64 docker container
+     (build + run `mon fast` there) — no flash cycle needed to find it**.
+  2. `MemTotal:` never matched: strncmp compared 10 bytes but the literal is
+     9 chars — the 10th (NUL) never equals the line's space. → 9.
+  3. Battery status truncated to "Chargin": batst[8] cannot hold "Charging"
+     (8 chars + NUL). → batst[16].
+- **Flashed twice** so both slots ended on the fixed build: b active, a
+  fallback; /data backups intact.
 
 ## 2026-12-17 (session 14): debug screen round 2 — sensors, motor, button fix (v4.8)
 

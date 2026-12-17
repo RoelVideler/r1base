@@ -1,36 +1,37 @@
-/* mon.c — Rabbit R1 base debug monitor (v4.8).
+/* mon.c — Rabbit R1 base debug monitor (v4.9).
  *
- * One-shot sampler for the debug screen: mic peak, accelerometer, gyroscope,
- * button presses + held state, wheel edges. Prints key-value lines, exits.
- * Called every ~2 s by the init status poller; no residency.
+ * Two modes, both one-shot (no residency — the button watcher is btnw):
  *
- * Usage:  mon [watch_ms] [vib_ms] [vib_level]
- *   watch_ms   how long (after the measurements) to watch the input devices
- *              for button/wheel edges (default 0 = peek-only behaviour)
- *   vib_ms     vibration pulse length on a button press, ms (default 120)
- *   vib_level  vibration brightness 0..255 (default 200)
+ *   mon fast    the 5 Hz path: reads everything the debug screen shows that
+ *               is cheap to read — mic (from the file the slow tier wrote),
+ *               accelerometer/gyroscope (latest hub records; the sensors are
+ *               switched on once and left to the hub's 20 ms stream),
+ *               battery/charger, memory, CPU% (delta vs /tmp/mon.cpu), load,
+ *               CPU temperature, uptime, /data mount, dropbear, tailscale0 —
+ *               all pre-formatted as ONE space-separated line for the
+ *               poller's `set --`. No subshells, no awk: two process spawns
+ *               per screen cycle (mon + splash) instead of ~15.
  *
- * Output lines:
- *   mic <peak|busy|err>     peak |sample| over ~85 ms, 48 kHz mono S16 from
- *                           pcmC0D1c; mic path ON only for the measurement
- *   acc <x> <y> <z>         accelerometer, mm/s² (r1metal's hub protocol:
- *                           accbatch + accactive, 36-byte records; sensor
- *                           switched OFF again before we exit)
- *   gyro <x> <y> <z>        gyroscope, raw hub words (same protocol)
- *   btnpress <n>            KEY_POWER press edges seen this run (duplicate
- *                           reporters mtk-kpd + mtk-pmic-keys deduped, 100 ms)
- *   btn <down|up>           KEY_POWER held RIGHT NOW (EVIOCGKEY at exit)
- *   wheel <±n>              KEY_UP/KEY_DOWN press edges this run (och1970)
+ *   mon mic     the slow tier (~1 Hz, run in the background by the poller):
+ *               one mic peak measurement (48 kHz mono S16 from pcmC0D1c,
+ *               r1metal's verified control sequence), prints "N"|"busy"|"err".
+ *               A measurement physically takes ~300 ms, so the mic cannot run
+ *               at 5 Hz; 1 Hz is plenty for a level display.
  *
- * Button reliability: the evdev fds are opened FIRST and held for the whole
- * run (~1.9 s of a ~2.1 s cycle), so the kernel buffers presses even while we
- * measure; the watch phase then drains and polls them. A counted press also
- * fires a vibration pulse (LED-class vibrator: brightness = level, duration).
+ * Field order (mon fast), 18 tokens:
+ *   mic acc gyro bat batV batmA batSt batC chg mem memt cpu ld tp up stor ssh ts
+ * acc/gyro are "x:y:z" (mm/s² / raw hub words) or "--"; cpu/tp may be "--".
  *
- * Mic sequence + capture params and the sensor-hub protocol are r1metal's
- * on-hardware-verified ones (card.rs:20-27, pcm.rs, input/hub.rs, tilt.rs,
- * inventory §2). ALSA ioctl structs are ported from their repr(C) definitions
- * and pinned with _Static_assert against the sizes their tests assert.
+ * Sensor note: the hub streams at 20 ms once batched+activated (r1metal's
+ * protocol); we drain the queue each cycle and keep the newest data record
+ * (action byte 0). At rest the gyro emits zero-marker records (action 4) ->
+ * "--", which is honest. The sensors stay on until reboot (/tmp/mon.sensor
+ * flag); the hub's own polling threads kept the accelerometer on anyway.
+ *
+ * The mic sequence and capture params are r1metal's on-hardware-verified
+ * ones (card.rs:20-27, pcm.rs, input/hub.rs, inventory §2). ALSA ioctl
+ * structs are ported from their repr(C) definitions and pinned with
+ * _Static_assert against the sizes their tests assert.
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -40,9 +41,12 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <poll.h>
-#include <time.h>
+#include <dirent.h>
 #include <sys/ioctl.h>
-#include <linux/input.h>
+#include <sys/stat.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <arpa/inet.h>
 
 /* ---------- ALSA control interface (mixer.rs port) ---------- */
 #define NAME_BYTES 44
@@ -203,6 +207,7 @@ static int read_period(int fd, short *buf) {
     return got > 0 ? (int)got : -1;
 }
 
+/* Returns 0 and sets *peak_out, or a negative error code. */
 static int mic_peak(int *peak_out) {
     if (ctl_open() < 0) return -1;
     mic_set(MIC_ON, N_ON);
@@ -257,25 +262,16 @@ static int mic_peak(int *peak_out) {
     return rc;
 }
 
-/* ---------- sensor hub: accelerometer + gyroscope (r1metal hub.rs/tilt.rs) --
- * Protocol: write "0,0,<period_ns>,0" to <dev>/batch, "1" to <dev>/active,
- * then read 36-byte records from the misc char device: i64 timestamp, byte 9
- * = record type (0 = data), i32 LE x/y/z at 12/16/20. Records survive across
- * off/on, so the queue is drained before switching on; we switch off again
- * before exiting (power). */
+/* ---------- sensor hub: accelerometer + gyroscope (r1metal hub.rs) --------
+ * Protocol: write "0,0,<period_ns>,0" to <dev>/batch, "1" to <dev>/active;
+ * the hub then streams 36-byte records: i64 timestamp, byte 9 = action
+ * (0 = data), i32 LE x/y/z at 12/16/20. We switch the sensors on once (the
+ * poller's first fast cycle; a /tmp flag marks it) and drain the queue every
+ * cycle, keeping the newest data record. */
 #define REC_BYTES 36
 #define REC_ACT   9
 #define REC_WORDS 12
 #define HUB_PERIOD "0,0,20000000,0"          /* handle 0, latency 0, 20 ms, 0 */
-
-typedef struct { const char *batch, *active, *node; } sensor_dev;
-
-static const sensor_dev ACC  = { "/sys/class/sensor/m_acc_misc/accbatch",
-                                 "/sys/class/sensor/m_acc_misc/accactive",
-                                 "/dev/m_acc_misc" };
-static const sensor_dev GYRO = { "/sys/class/sensor/m_gyro_misc/gyrobatch",
-                                 "/sys/class/sensor/m_gyro_misc/gyroactive",
-                                 "/dev/m_gyro_misc" };
 
 static void sys_write_str(const char *path, const char *s) {
     FILE *fp = fopen(path, "w");
@@ -284,154 +280,215 @@ static void sys_write_str(const char *path, const char *s) {
     fclose(fp);
 }
 
-/* Returns 0 and fills xyz, or -1 when nothing readable arrived. */
-static int sensor_sample(const sensor_dev *s, int xyz[3]) {
-    int fd = open(s->node, O_RDONLY | O_NONBLOCK);
+/* Newest data record in the queue, or -1 when none arrived. */
+static int sensor_drain_latest(const char *node, int xyz[3]) {
+    int fd = open(node, O_RDONLY | O_NONBLOCK);
     if (fd < 0) return -1;
-    char junk[REC_BYTES * 16];                       /* stale records: drop */
-    while (read(fd, junk, sizeof junk) > 0) { /* keep draining until empty */ }
-    sys_write_str(s->batch, HUB_PERIOD);
-    sys_write_str(s->active, "1");
     int got = -1;
-    for (int t = 0; t < 10 && got < 0; t++) {
-        usleep(15000);
-        unsigned char rec[REC_BYTES];
-        if (read(fd, rec, REC_BYTES) == REC_BYTES && rec[REC_ACT] == 0) {
+    unsigned char rec[REC_BYTES];
+    for (int i = 0; i < 64; i++) {
+        if (read(fd, rec, REC_BYTES) != REC_BYTES) break;
+        if (rec[REC_ACT] == 0) {
             memcpy(&xyz[0], rec + REC_WORDS,      4);
             memcpy(&xyz[1], rec + REC_WORDS + 4,  4);
             memcpy(&xyz[2], rec + REC_WORDS + 8,  4);
             got = 0;
         }
     }
-    sys_write_str(s->active, "0");                   /* off — don't leave on */
     close(fd);
     return got;
 }
 
-/* ---------- vibrator (LED class: brightness = level, duration = ms) -------- */
-static void vib_write(const char *path, const char *val) {
-    FILE *fp = fopen(path, "w");
-    if (!fp) return;
-    fputs(val, fp);
-    fclose(fp);
-}
-static void vibrate(int level, int ms) {
-    char b[16], d[16];
-    snprintf(b, sizeof b, "%d", level);
-    snprintf(d, sizeof d, "%d", ms);
-    vib_write("/sys/class/leds/vibrator/brightness", b);
-    vib_write("/sys/class/leds/vibrator/duration", d);
-    vib_write("/sys/class/leds/vibrator/activate", "1");
+static int read_first_int(const char *path, long long *out) {
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    int ok = fscanf(f, "%lld", out) == 1;
+    fclose(f);
+    return ok;
 }
 
-/* ---------- buttons + wheel (evdev) ---------- */
-#define KEYBITS ((int)(sizeof(unsigned long) * 8))
-static int key_down(const unsigned long *bits, int key) {
-    return (int)((bits[key / KEYBITS] >> (key % KEYBITS)) & 1UL);
-}
+/* ---------- the 5 Hz telemetry line ---------- */
+static void do_fast(void) {
+    char mic[16] = "--",  acc[32] = "--",  gyro[32] = "--";
+    char bat[8]  = "--",  batv[12] = "--", batma[12] = "--";
+    char batst[16] = "?", batc[8]  = "--", chg[12]   = "off";
+    char mem[8]  = "--",  memt[8]  = "--", cpu[4]    = "--";
+    char ld[12]  = "--",  tp[8]    = "--", up[12]    = "--";
+    char stor[8] = "MISSING", ssh[5] = "DOWN", ts[5] = "down";
+    FILE *f;
+    char line[160];
+    long long v;
 
-static int btn_fds[4], n_btn = 0;
-static int wheel_fd = -1;
+    /* mic: the slow tier's latest result */
+    f = fopen("/tmp/mon.mic", "r");
+    if (f) { if (fgets(mic, sizeof mic, f)) mic[strcspn(mic, "\r\n")] = 0; fclose(f); }
 
-static void scan_input(void) {
-    for (int i = 0; i < 8 && (n_btn < 4 || wheel_fd < 0); i++) {
-        char path[32], name[64];
-        snprintf(path, sizeof path, "/dev/input/event%d", i);
-        int fd = open(path, O_RDONLY | O_NONBLOCK);
-        if (fd < 0) continue;
-        memset(name, 0, sizeof name);
-        if (ioctl(fd, EVIOCGNAME(sizeof name), name) < 0) { close(fd); continue; }
-        if (strstr(name, "kpd") || strstr(name, "pmic-keys")) {
-            if (n_btn < 4) btn_fds[n_btn++] = fd; else close(fd);
-        } else if (strstr(name, "och1970")) {
-            if (wheel_fd < 0) wheel_fd = fd; else close(fd);
-        } else {
-            close(fd);
+    /* sensors: on once, then drain the hub's 20 ms stream */
+    if (access("/tmp/mon.sensor", F_OK) != 0) {
+        sys_write_str("/sys/class/sensor/m_acc_misc/accbatch",  HUB_PERIOD);
+        sys_write_str("/sys/class/sensor/m_acc_misc/accactive", "1");
+        sys_write_str("/sys/class/sensor/m_gyro_misc/gyrobatch",  HUB_PERIOD);
+        sys_write_str("/sys/class/sensor/m_gyro_misc/gyroactive", "1");
+        f = fopen("/tmp/mon.sensor", "w");
+        if (f) fclose(f);
+    }
+    int axyz[3], gxyz[3];
+    if (sensor_drain_latest("/dev/m_acc_misc", axyz) == 0)
+        snprintf(acc, sizeof acc, "%d:%d:%d", axyz[0], axyz[1], axyz[2]);
+    if (sensor_drain_latest("/dev/m_gyro_misc", gxyz) == 0)
+        snprintf(gyro, sizeof gyro, "%d:%d:%d", gxyz[0], gxyz[1], gxyz[2]);
+
+    /* battery + charger */
+    if (read_first_int("/sys/class/power_supply/battery/capacity", &v))
+        snprintf(bat, sizeof bat, "%lld%%", v);
+    if (read_first_int("/sys/class/power_supply/battery/voltage_now", &v))
+        snprintf(batv, sizeof batv, "%.2fV", v / 1000000.0);
+    if (read_first_int("/sys/class/power_supply/battery/current_now", &v))
+        snprintf(batma, sizeof batma, "%+.0fmA", v / 1000.0);
+    f = fopen("/sys/class/power_supply/battery/status", "r");
+    if (f) {
+        if (fgets(batst, sizeof batst, f)) {
+            batst[strcspn(batst, "\r\n")] = 0;
+            if (!strcmp(batst, "Charging"))         strcpy(batst, "Chg");
+            else if (!strcmp(batst, "Discharging")) strcpy(batst, "Dis");
+            else if (!strcmp(batst, "Full"))        strcpy(batst, "Full");
+            else if (!strcmp(batst, "Not charging")) strcpy(batst, "NChg");
+            else if (!batst[0])                     strcpy(batst, "?");
+        }
+        fclose(f);
+    }
+    if (read_first_int("/sys/class/power_supply/battery/temperature", &v))
+        snprintf(batc, sizeof batc, "%lldC", v);
+    if (read_first_int("/sys/class/power_supply/mt6370_pmu_charger/online", &v) && v == 1) {
+        f = fopen("/sys/class/power_supply/mt6370_pmu_charger/type", "r");
+        if (f) { if (fgets(chg, sizeof chg, f)) chg[strcspn(chg, "\r\n")] = 0;
+                 else strcpy(chg, "on"); fclose(f); }
+        else strcpy(chg, "on");
+    }
+
+    /* memory */
+    f = fopen("/proc/meminfo", "r");
+    while (f && fgets(line, sizeof line, f)) {
+        if (!strncmp(line, "MemAvailable:", 13)) {
+            long long kb; if (sscanf(line + 13, "%lld", &kb) == 1)
+                snprintf(mem, sizeof mem, "%.1f", kb / 1048576.0);
+        } else if (!strncmp(line, "MemTotal:", 9)) {
+            long long kb; if (sscanf(line + 9, "%lld", &kb) == 1)
+                snprintf(memt, sizeof memt, "%.1f", kb / 1048576.0);
         }
     }
-}
+    if (f) fclose(f);
 
-static long now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long)ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
-}
-
-/* Drain + poll every input fd until `until_ms`. Press edges are counted (the
- * two KEY_POWER reporters are deduped with a 100 ms window) and each counted
- * press fires a vibration pulse. Wheel edges accumulate signed. */
-static void watch_input(long until_ms, int vib_ms, int vib_level,
-                        int *presses, int *wheel) {
-    struct pollfd pfd[8];
-    int nf = 0;
-    for (int i = 0; i < n_btn; i++)  { pfd[nf].fd = btn_fds[i]; pfd[nf].events = POLLIN; nf++; }
-    if (wheel_fd >= 0)               { pfd[nf].fd = wheel_fd;   pfd[nf].events = POLLIN; nf++; }
-    long last_press = -1000;
-    struct input_event ev;
-    while (nf > 0) {
-        long remain = until_ms - now_ms();
-        if (remain <= 0) break;
-        if (poll(pfd, nf, (int)remain) <= 0) break;
-        for (int i = 0; i < nf; i++) {
-            if (!(pfd[i].revents & POLLIN)) continue;
-            while (read(pfd[i].fd, &ev, sizeof ev) == (ssize_t)sizeof ev) {
-                if (ev.type != EV_KEY || ev.value != 1) continue;   /* press only */
-                if (pfd[i].fd == wheel_fd) {
-                    if (ev.code == KEY_UP)        (*wheel)++;
-                    else if (ev.code == KEY_DOWN) (*wheel)--;
-                } else if (ev.code == KEY_POWER) {
-                    long t = now_ms();
-                    if (t - last_press > 100) {          /* duplicate reporters */
-                        last_press = t;
-                        (*presses)++;
-                        if (vib_ms > 0) vibrate(vib_level, vib_ms);
-                    }
+    /* cpu%: delta vs the previous cycle (/tmp/mon.cpu) */
+    {
+        long long pi = 0, pt = 0;
+        f = fopen("/tmp/mon.cpu", "r");
+        if (f) { if (fscanf(f, "%lld %lld", &pi, &pt) != 2) pi = pt = 0; fclose(f); }
+        long long idle = -1, tot = -1;
+        f = fopen("/proc/stat", "r");
+        if (f && fgets(line, sizeof line, f)) {
+            long long u, n, s, i, io, irq, sq, stl;
+            int nf = sscanf(line + 3, "%lld %lld %lld %lld %lld %lld %lld %lld",
+                            &u, &n, &s, &i, &io, &irq, &sq, &stl);
+            if (nf >= 4) {
+                idle = i + (nf >= 5 ? io : 0);
+                tot  = u + n + s + i + idle
+                       + (nf >= 6 ? irq : 0) + (nf >= 7 ? sq : 0)
+                       + (nf >= 8 ? stl : 0);
+                if (pt > 0 && tot >= pt && idle >= pi) {
+                    long long d = tot - pt, di = idle - pi;
+                    if (d > 0) snprintf(cpu, sizeof cpu, "%d", (int)((d - di) * 100 / d));
                 }
             }
         }
+        if (f) fclose(f);                     /* single close of /proc/stat */
+        if (idle >= 0) {                      /* delta state for next cycle */
+            f = fopen("/tmp/mon.cpu", "w");
+            if (f) { fprintf(f, "%lld %lld\n", idle, tot); fclose(f); }
+        }
     }
+
+    /* load average */
+    f = fopen("/proc/loadavg", "r");
+    if (f) { if (fgets(line, sizeof line, f)) sscanf(line, "%11s", ld); fclose(f); }
+
+    /* CPU temperature (zone found by type name) */
+    for (int z = 0; z < 32; z++) {
+        char p[80], ty[32];
+        snprintf(p, sizeof p, "/sys/class/thermal/thermal_zone%d/type", z);
+        f = fopen(p, "r");
+        if (!f) continue;
+        int ok = 0;
+        if (fgets(ty, sizeof ty, f)) { ty[strcspn(ty, "\r\n")] = 0; ok = !strcmp(ty, "mtktscpu"); }
+        fclose(f);
+        if (ok) {
+            snprintf(p, sizeof p, "/sys/class/thermal/thermal_zone%d/temp", z);
+            f = fopen(p, "r");
+            if (f) { long long t; if (fscanf(f, "%lld", &t) == 1)
+                         snprintf(tp, sizeof tp, "%.1f", t / 1000.0); fclose(f); }
+            break;
+        }
+    }
+
+    /* uptime */
+    f = fopen("/proc/uptime", "r");
+    if (f) { double s; if (fscanf(f, "%lf", &s) == 1)
+                 snprintf(up, sizeof up, "%d:%02d", (int)s / 3600, ((int)s % 3600) / 60);
+             fclose(f); }
+
+    /* /data mounted? */
+    f = fopen("/proc/mounts", "r");
+    while (f && fgets(line, sizeof line, f))
+        if (strstr(line, " /data ")) { strcpy(stor, "ok"); break; }
+    if (f) fclose(f);
+
+    /* dropbear alive? */
+    DIR *dp = opendir("/proc");
+    struct dirent *de;
+    while (dp && (de = readdir(dp))) {
+        if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+        char p[64], cm[32];
+        snprintf(p, sizeof p, "/proc/%s/comm", de->d_name);
+        f = fopen(p, "r");
+        if (!f) continue;
+        if (fgets(cm, sizeof cm, f)) {
+            cm[strcspn(cm, "\r\n")] = 0;
+            if (!strcmp(cm, "dropbear")) strcpy(ssh, "up");
+        }
+        fclose(f);
+    }
+    if (dp) closedir(dp);
+
+    /* tailscale0 has an IPv4? */
+    struct ifaddrs *ifa = NULL, *cur;
+    if (getifaddrs(&ifa) == 0) {
+        for (cur = ifa; cur; cur = cur->ifa_next)
+            if (cur->ifa_addr && cur->ifa_addr->sa_family == AF_INET &&
+                cur->ifa_name && !strcmp(cur->ifa_name, "tailscale0")) {
+                strcpy(ts, "up");
+                break;
+            }
+        freeifaddrs(ifa);
+    }
+
+    printf("%s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s\n",
+           mic, acc, gyro, bat, batv, batma, batst, batc, chg,
+           mem, memt, cpu, ld, tp, up, stor, ssh, ts);
 }
 
 int main(int argc, char **argv) {
-    int watch_ms = argc >= 2 ? atoi(argv[1]) : 0;
-    int vib_ms   = argc >= 3 ? atoi(argv[2]) : 120;
-    int vib_lvl  = argc >= 4 ? atoi(argv[3]) : 200;
-
-    /* Open the input devices FIRST: the kernel buffers their events for as
-     * long as we hold the fds, so presses during the measurements below are
-     * kept, not lost. */
-    scan_input();
-
-    int peak = 0;
-    int micr = mic_peak(&peak);
-
-    int axyz[3] = {0, 0, 0}, gxyz[3] = {0, 0, 0};
-    int accr = sensor_sample(&ACC, axyz);
-    int gyror = sensor_sample(&GYRO, gxyz);
-
-    int presses = 0, wheel = 0;
-    if (watch_ms > 0)
-        watch_input(now_ms() + watch_ms, vib_ms, vib_lvl, &presses, &wheel);
-
-    int down = 0;
-    unsigned long keys[64];                  /* 256 B on arm32 > KEY_MAX */
-    for (int i = 0; i < n_btn; i++) {
-        memset(keys, 0, sizeof keys);
-        if (ioctl(btn_fds[i], EVIOCGKEY(sizeof keys), keys) == 0 &&
-            key_down(keys, KEY_POWER)) down = 1;
+    if (argc >= 2 && !strcmp(argv[1], "mic")) {
+        int peak = 0;
+        int r = mic_peak(&peak);
+        if (r == 0)       printf("%d\n", peak);
+        else if (r == -2) printf("busy\n");
+        else              printf("err\n");
+        return 0;
     }
-    for (int i = 0; i < n_btn; i++) close(btn_fds[i]);
-    if (wheel_fd >= 0) close(wheel_fd);
-
-    if (micr == 0)       printf("mic %d\n", peak);
-    else if (micr == -2) printf("mic busy\n");
-    else                 printf("mic err\n");
-    if (accr == 0)       printf("acc %d %d %d\n", axyz[0], axyz[1], axyz[2]);
-    else                 printf("acc --\n");
-    if (gyror == 0)      printf("gyro %d %d %d\n", gxyz[0], gxyz[1], gxyz[2]);
-    else                 printf("gyro --\n");
-    printf("btnpress %d\n", presses);
-    printf("btn %s\n", down ? "down" : "up");
-    printf("wheel %+d\n", wheel);
+    if (argc >= 2 && !strcmp(argv[1], "fast")) {
+        do_fast();
+        return 0;
+    }
+    fprintf(stderr, "usage: mon fast | mon mic\n");
     return 0;
 }
