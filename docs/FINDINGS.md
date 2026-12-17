@@ -32,11 +32,11 @@ v4.7 turns it into a live **debug screen** (10 telemetry lines incl. mic level a
 
 | Item | State |
 |---|---|
-| Firmware | kernel `4.19.191-r1metal` build #754 (clang 23.1.3); **slot _b_ = v4.9 (active), slot _a_ = v4.9 (fallback)** — both slots on the fixed build — active alternates per A/B flash |
+| Firmware | kernel `4.19.191-r1metal` build #754 (clang 23.1.3); **slot _a_ = v4.10 (active), slot _b_ = v4.9 (fallback, n-1)** — active alternates per A/B flash |
 | Bootloader | unlocked (`verifiedbootstate=orange`) |
-| Slots | active _b_ (prio 15, marked) / fallback _a_ v4.9 (prio 14) — read `androidboot.slot_suffix` from `/proc/cmdline` for the live one. Pre-flash slot contents backed up on `/data` (sessions 11–15) |
-| Boot | v4.9 boots straight to network: auto-WiFi + SSH at boot, no USB needed; **startup screen on the panel from t≈0.75 s** |
-| Display | **debug screen live at 5 Hz (v4.9)** — 12 slots: storage/ssh/wifi(SSID)/tailnet, battery (%, V, mA, °C), mem, cpu%+load+temp, mic peak (1 Hz), accelerometer (verified), gyroscope (raw), button count + held state + wheel (resident `btnw`, instant vibration on press), uptime/charger; `mon fast` = one C line, zero awk; `splash multi` page-1 double buffer (tear-free); `splash shot` screenshots |
+| Slots | active _a_ (prio 15, marked) / fallback _b_ v4.9 (prio 14) — read `androidboot.slot_suffix` from `/proc/cmdline` for the live one. Pre-flash slot contents backed up on `/data` (sessions 11–16) |
+| Boot | v4.10 boots straight to network: auto-WiFi + SSH at boot, no USB needed; **startup screen on the panel from t≈0.75 s** |
+| Display | **debug screen live at 5 Hz (v4.10; version line reads "R1Base v4.10")** — 12 slots: storage/ssh/wifi(SSID)/tailnet, battery (%, V, mA, °C), mem, cpu%+load+temp, mic peak (1 Hz), accelerometer (verified), gyroscope (raw), button count + held state + wheel (resident `btnw`, instant vibration on press), uptime/charger; `mon fast` = one C line, zero awk; `splash multi` page-1 double buffer (tear-free); `splash shot` screenshots |
 | Console | live CDC-ACM gadget; root shell `uid=0` (recovery-only now) |
 | SSH | **dropbear on `0.0.0.0:22`**; ed25519 host key persists on `/data`; 4 keys baked; interactive shells work (devpts baked in) |
 | Tailscale | **on tailnet as `r1` @ R1_TAILNET_IP** (tailscale0 /32); tailscaled 1.104.7 from `/data/tailscale/`, state on `/data`; supervised autostart |
@@ -88,6 +88,29 @@ skill `references/r1distro-build.md`.)
       gates the reboot, auto-restore on mismatch.
     - **Recovery floor unchanged:** r1metal on slot _a_ + stock backup; worst case = replug USB +
       `trig_flash.py`.
+
+## 2026-12-17 (session 16): v4.10 — "R1Base" version prefix + camera swivel motor control verified
+
+- **User request**: show "R1Base" before the version number on the screen (clarity on
+  which version line it is); question about camera-motor control.
+- **v4.10**: init.sh writes "R1Base v4.10" to /etc/r1distro-version; splash passes it
+  through as state[0] → the screen shows "R1Base v4.10" under the title, and the SSH
+  query matches. Base version bumped (base-line rule: any image change = new base
+  version). Flashed to slot a (active); slot b stays v4.9 as the n-1 fallback.
+- **Camera swivel motor — control verified end-to-end** (corrects the session-14 note
+  that called the ms35774 an unrelated "slide" motor with no control interface): DT
+  `step_motor_ms35774` (compatible `relmon,ms35774`, status okay) IS the camera swivel;
+  the driver exposes one rw attribute
+  `/sys/devices/platform/step_motor_ms35774/orientation` — write the target angle
+  (degrees, plain text), read back the current angle. r1metal's protocol
+  (impshell/camera/swivel.rs + funcore/hw/camera/swivel.rs): FRONT=0°, PARKED=90°,
+  REAR=180°; write only when different from current; poll the readback until reached;
+  speed ~2460 µs/degree (6×410); timeout = 4 × (10 ms + |Δ| × 2460 µs). Live test:
+  90 → 0 → 90 → 180 → 90, every readback confirmed (the camera physically moved
+  through each position). No enable/power step needed — the driver handles its
+  pdn/enn pinctrl on write.
+- **Appliance implication**: the walkie gets real camera-direction control (r1metal:
+  Front = "at whoever holds the device"); part of the hw/camera ingredient lift.
 
 ## 2026-12-17 (session 15): v4.9 — 5 Hz debug screen + iPhone hotspot in WiFi list
 
