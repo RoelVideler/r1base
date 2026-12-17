@@ -117,9 +117,20 @@ skill `references/r1distro-build.md`.)
   r1metal's silence threshold is 64, so this is real mic data), `btn: up wh 0`,
   `up: 0:00 chg: USB`; `splash shot` → fbshot.py → vision check: clean 10-line
   layout, nothing clipped.
-- **Observation**: loadavg sits at 6.5–12.0 while the CPU is near-idle
-  (/proc/stat) — some task(s) in D-state; harmless so far, now visible on the
-  debug screen (ld field) for follow-up.
+- **Observation → resolved (same day)**: loadavg sits ~12 while the CPU is
+  near-idle. Cause: **11 MTK vendor kernel threads sleep forever in D-state
+  polling loops** (msleep is TASK_UNINTERRUPTIBLE and loadavg counts it):
+  display (`ddp_irq_log_kth`, `disp_check`), `decouple_trigger`, `typec_attach`,
+  `ccci_poll1`, `ipi_cpu_dvfs_rt` (sspm_ipi_recv_wait), `gauge_coulomb`,
+  `battery_update`, `power_misc`, `charger_routine`, `hyn_touch`. All are kthreadd
+  children — none are ours (our userspace: ~15 sh/sleep + dropbear + tailscaled +
+  wpa_supplicant). Stock Android shows the same number (same kernel/drivers); the
+  6.52 seen on the v4.7 screen was the post-boot ramp (screenshot at uptime 0:00 —
+  loadavg converges over ~5–15 min). Harmless, no action taken; CPU% remains the
+  true utilisation signal, and an ld spike above ~15 would mean real work.
+  Side discovery: the R1 does carry an accel/gyro (nanohub: `accel_polling`,
+  `gyro_polling` threads, 3 iio devices) and a haptic motor driver
+  (`m35774_step_mot`) — future sensor-slot candidates.
 - Fallback chain now: a = v4.7 (active) / b = v4.6 / `/data` backups of both
   pre-flash slots.
 
