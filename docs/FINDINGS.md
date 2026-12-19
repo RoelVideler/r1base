@@ -1,6 +1,6 @@
 # Rabbit R1 — Project Findings & State
 
-_Updated 2026-12-19 (session 23: **v4.14 built/flashed/F1-F2 verified; chglim charge ceiling live; pstore preserved; nohup/timeout exec quirk root-caused; xray final tally; dwell armed. Device: R1Base v4.14 (slot a) = r1walkie 0.4.**)_
+_Updated 2026-12-19 (session 25: **v4.15 built/flashed — liveness probes + netmgr v1.5 in-image; liveness verified live (netmgr killed → poller restarted in 8 s); slots b=v4.15/a=v4.14.** Session 24: **the ghost route — default route vanished ~01:00, tailnet silently dead 7 h; the honest screen line caught it; netmgr v1.5 (route-aware health + DHCP repair + 6 h lease renewal) deployed, self-heal verified in 8 s.** Session 23: **v4.14 built/flashed/F1-F2 verified; chglim charge ceiling live; pstore preserved; nohup/timeout exec quirk root-caused; xray final tally; dwell armed.** Device: R1Base v4.14 (slot a) = r1walkie 0.4.**)_
 
 **Project goal (user-stated, 2026-12-13):** the R1 becomes a **walkie-talkie terminal for Hermes Agent** —
 voice I/O (mic / speaker / button / LED / screen) on the device; the brain (STT/TTS/LLM) stays on the Mac
@@ -12,7 +12,7 @@ _Device: Rabbit R1, serial `YOUR_R1_SERIAL`, MT6765 (8× Cortex-A53, ~4 GB RAM).
 
 ## TL;DR
 
-**Our distro (now v4.14) is networked, on the tailnet, and wirelessly re-flashable — the R1 needs no USB
+**Our distro (now v4.15) is networked, on the tailnet, and wirelessly re-flashable — the R1 needs no USB
 cable for day-to-day work *or* firmware updates.** It boots, auto-joins WiFi from `/data/r1distro/wifi.conf`,
 takes a DHCP lease via the static `udhcpc_helper`, serves **dropbear on `0.0.0.0:22`** (interactive PTY
 shells work — devpts baked in), and **tailscaled autostarts + keeps it on the tailnet as `r1` @
@@ -28,9 +28,9 @@ screen live (battery, tailnet up/down, wifi mirror) and adds on-device screensho
 v4.7 turns it into a live **debug screen** (10 telemetry lines incl. mic level and button, via the
 `mon` helper). **Since then: v4.10–v4.13 added the R1Base screen prefix, camera-motor control, the CPU-telemetry fix, the screen power policy (r1walkie 0.2) and reserve mode (0.3); the v4.13 WiFi watchdog froze twice in one day — its bounded replacement (`netmgr`) is deployed live and ships in the upcoming v4.14, alongside the user-verified 5-click shutdown gesture (sessions 19–22).**
 
-## Current verified state (v4.14, 2026-12-19)
+## Current verified state (v4.15, 2026-12-19)
 
-_(v4.14 live from slot a since 2026-12-19 00:49; slot b = v4.12 fallback; battery held at its charge ceiling while docked — see session 23. Rows below describe the v4.13 verification state.)_
+_(v4.15 live from slot b since 2026-12-19 08:21; slot a = v4.14 fallback; rows below still describe the v4.13 verification state.)_
 
 | Item | State |
 |---|---|
@@ -50,6 +50,63 @@ _(v4.14 live from slot a since 2026-12-19 00:49; slot b = v4.12 fallback; batter
 | Network recovery | **v4.13's init.sh 6f3 watchdog is broken** (kill-without-reset + unbounded udhcpc → froze twice, sessions 21–22). Replacement `netmgr` (bounded ladder L1→L2→L3→exhausted-slow-retry, never reboots, SSID-change re-lease) **deployed live at `/data/r1distro/netmgr`, dormant since the 14:40 power cycle** — bakes into the v4.14 image |
 | Self-flash | **proven via A/B switch** (latest: v4.13 → slot _b_, 2026-12-18, sha `e4612f97…`; the lz4-frame-format bootloop + fastboot recovery = session 20): write inactive → flip `para` priority (CRC-verified; target marked `0x9F`) → `reboot -f`. Tool `tools/ab_flash.py` |
 | Recovery floor | stock `boot_a/dtbo_a/dtbo_b.bin` in `STOCK_BACKUP_DIR/dump/` (hash-verified) + USB fastboot (preloader → `FASTBOOT` bytes); the other slot (v4.12) on-device; **manual WiFi heal recipe via console** (session 21, proven 3×, ~15 s) |
+
+## 2026-12-19 (session 25): v4.15 — the carried fixes ship in-image; liveness verified
+
+Built (sha 892476f9…ef58c, 17,410,048 B), flashed slot b through the guarded flow (dry-run →
+sha gate → read-back → switch → para verify), booted clean ~08:21. Content vs the v4.14 image:
+the poller **liveness probes** (netmgr/chglim pidfile checks — pidof cannot see /bin/sh scripts)
+and **netmgr v1.5** (route-aware health, bounded-DHCP route repair, 6-hourly lease renewal),
+in-image instead of hot-swapped. The interim netmgr shim retired at this boot (verified gone).
+
+**Liveness verified live:** killed netmgr at 08:22:35 → kmsg "netmgr: restarted by poller" at
+08:22:43 (8 s) → new pid, state healthy. chglim HELD at 99 % across the flash cycle; auto-
+connect via the 6f ip-link-up path; default route present; pstore preserving; honest tailnet
+line `up`; gesture btnw in-image.
+
+Slot map after this: **b = v4.15 (active), a = v4.14 (fallback)** — the fallback improved
+rather than degraded (v4.12 was replaced by v4.14; v4.12 remains archived on the Mac).
+The ghost-route gap is now closed natively: route loss → netmgr self-heal (~10 s); netmgr
+death → poller resurrection (~8 s); lease lapse → 6-hourly renewal. Device and committed
+source converge except the version bump + netmgr v1.5 in the clones (staged, uncommitted —
+one sanitisation round + leak check + the user's go-ahead before push).
+
+## 2026-12-19 (session 24): the ghost route — a silent 7-hour tailnet outage, caught by the honest screen line
+
+Morning: the debug screen showed **tailnet: no route** — v4.14's honest indicator reporting a
+real failure. USB-console diagnosis (tailnet SSH was dead): WiFi COMPLETED on the home SSID,
+lease alive (R1_LAN_IP), tailscale0 still holding its address, netmgr "healthy" — but
+**no default route**: `ip route show` carried only the LAN subnet plus tailscale0's peer
+routes. Without it tailscaled cannot reach control/DERP, so the tailnet was silently dead.
+tailscaled.log.1 corroborates the window: a storm of ~8,400 error lines/hour (map-update
+"network is unreachable") from ~01:00 until the 07:56 repair, versus ~100/hour on the quiet
+day before. dmesg shows zero WiFi link events and wifi.log zero netmgr actions in between —
+**the deleter of the route is not provable retroactively** (no audit trail for `ip route
+del`); it vanished between the 00:56 post-F2 verification and ~01:00.
+
+Immediate fix: `ip route replace default via 192.168.1.1 dev wlan0` → tailnet instantly
+healthy (SSH back at 07:57, screen `tailnet: up`, node online in tailscale status).
+
+**netmgr v1.5** — the permanent fix for this failure class:
+- the health check now requires COMPLETED **+ IPv4 + a default route** (`has_route` parses
+  /proc/net/route; the old IPv4-alone check stayed blind for 7 hours);
+- route loss → state `noroute <n>s` + a bounded udhcpc re-run every cycle until the route
+  returns (udhcpc_helper's `addr replace`/`route replace` makes it idempotent), then
+  RESTORED logged;
+- **periodic lease renewal** (`renew_hours`, default 6): the one-shot boot udhcpc never
+  renews and the home lease is 24 h — renewal keeps it from lapsing overnight.
+
+Deployed at 08:03 to /data/r1distro/netmgr + hot-swap over the running /sbin copy. **The
+flashed v4.14 image still carries v1 netmgr** — v1.5 plus the poller liveness probes bake
+into the next image build.
+
+**Self-heal verified live:** deliberate `ip route del default` at 08:03:28 → netmgr detected
+8 s later, "NO DEFAULT ROUTE — repairing", udhcpc re-run, "DEFAULT ROUTE RESTORED" +
+"RESTORED after 0s (route loss)" at 08:03:36 — tailnet ping 3–5 ms, zero human action. The
+7-hour silent outage is now a ~10-second self-heal.
+
+Ground rule 10 (dev-test plan): **has_ip ≠ reachable — network health checks must verify the
+default route**, not just an address.
 
 ## 2026-12-19 (session 23): v4.14 = r1walkie 0.4 — built, flashed, F1/F2 verified; chglim charge ceiling; pstore alive; the nohup/timeout exec quirk
 
@@ -950,14 +1007,14 @@ busybox lacks a `crc32` applet — mark_slot computes it in C.
 - [x] **F1/F2 fault-injection tests** — **PASS 2026-12-19 (session 23):** F1 (kill supplicant)
       healed in 35 s via L1; F2 (interface down) healed ~45 s via L2 @61 s, RESTORED @74 s;
       no reboots, final state healthy (test-plan results log). F4/F6/F7 remain open.
-- [ ] **Hotspot dwell test — ARMED 2026-12-19 01:10:** dwell-watch.sh on the device (2 h
-      window); on first beacon dwell-test.sh runs 45 min of sampling + tailnet pings, then
-      restores home. Proves walkie standby over hotspot (F5 proved the join). Results:
-      /data/log/dwell.log + dwell-watch.log.
+- [ ] **Hotspot dwell test — ARMED 2026-12-19 01:10; window EXPIRED 03:00 — no beacon appeared
+      (hotspot off all night), test never ran.** Proves walkie standby over hotspot (F5 proved
+      the join). Scripts stay on /data (dwell-test.sh + dwell-watch.sh); re-arm with
+      `nohup sh /data/r1distro/dwell-watch.sh >/dev/null 2>&1 &` when the phone is available,
+      or run dwell-test.sh directly if the hotspot is already on.
 - [x] **Publish v4.13/0.3** (DONE 2026-12-19) — subagent sanitisation + independent leak-check PASS;
       pushed r1base `0341faa` + r1walkie `1b8af27`, remotes verified.
-- [ ] **Publish v4.14/0.4** — batch staged in the clones; sanitisation round 2 PASS; independent
-      leak check next; push waits for the user's go-ahead. Same gate as 0.3.
+- [x] **Publish v4.14/0.4 + v4.15 deltas** — DONE 2026-12-19: round-3 gate (sanitisation + independent leak check) PASS; pushed r1base (v4.14 `c901d3a` + v4.15 follow-up) and r1walkie (`015f05e`); remotes verified.
 - [ ] **r1walkie appliance scaffold** (the appliance workstream): Rust daemon
       per `research/r1walkie-appliance-plan.md` — sentinel + supervised wrapper + crash-loop
       auto-disable first, then audio bring-up (PTT hold → pcmC0D1c → stream), then UI takeover

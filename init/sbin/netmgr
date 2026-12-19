@@ -1,5 +1,5 @@
 #!/bin/sh
-# netmgr — bounded WiFi recovery state machine (v4.14).
+# netmgr — bounded WiFi recovery state machine (v4.15).
 #
 # Replaces the init.sh 6f3 watchdog, which froze twice on 2026-12-18:
 # it killed wpa_supplicant with NO interface reset (wedging the radio into
@@ -25,8 +25,16 @@
 # SSID changed while COMPLETED -> flush + re-lease (fixes the stale-IP /
 #   tailnet-dark failure seen when roaming between networks).
 #
+# v1.5 (2026-12-19, "the ghost route"): the health check now ALSO requires a
+#   default route. Incident: associated + leased, but the default route was
+#   gone by ~01:00 (tailscaled stormed errors for 7 h; the tailnet silently
+#   died while has_ip kept passing). Route loss -> bounded DHCP re-run
+#   (udhcpc_helper replaces addr+route idempotently) until restored, plus
+#   periodic lease renewal (renew_hours, default 6) — the one-shot boot
+#   udhcpc never renews and the home lease is 24 h.
+#
 # State file for the screen/monitor: /tmp/netmgr.state
-#   "healthy" | "L<n> <age>s" | "exhausted <age>s" | "dhcp <n>s"
+#   "healthy" | "L<n> <age>s" | "exhausted <age>s" | "dhcp <n>s" | "noroute <n>s"
 #
 # Usage: netmgr            (init.sh runs it backgrounded; one instance only)
 
@@ -62,6 +70,7 @@ log() {
 
 wpa_status()  { timeout 5 "$WPACLI" -p "$CTL" status 2>/dev/null; }
 has_ip()      { timeout 5 ip -4 -o addr show "$IFACE" 2>/dev/null | grep -q ' inet '; }
+has_route()   { awk '$2 == "00000000" && $1 != "tailscale0" {f=1} END {exit !f}' /proc/net/route 2>/dev/null; }
 sup_alive()   { timeout 5 "$WPACLI" -p "$CTL" ping >/dev/null 2>&1; }
 lease_ip()    { timeout 5 ip -4 -o addr show "$IFACE" 2>/dev/null | sed -n 's#.*inet \([0-9.]*\).*#\1#p' | head -1; }
 
@@ -101,6 +110,7 @@ down_since=0
 level=0
 last_slow=0
 last_ssid=""
+last_renew=$(date +%s)   # v1.5: first renewal RN hours after start (boot udhcpc just leased)
 
 log "netmgr started (pid $$, defaults reloaded from net.conf each cycle)"
 
@@ -109,6 +119,7 @@ while true; do
     SA=$(conf stuck_after 120);    WA=$(conf wedged_after 300)
     EX=$(conf exhausted 600);      SR=$(conf slow_retry 300)
     DT=$(conf dhcp_timeout 25)
+    RN=$(conf renew_hours 6)
 
     NOW=$(date +%s)
     OUT=$(wpa_status)
@@ -123,12 +134,35 @@ while true; do
         fi
         [ -n "$SS" ] && last_ssid="$SS"
 
-        if has_ip; then
+        if has_ip && has_route; then
+            if [ $((NOW - last_renew)) -ge $((RN * 3600)) ]; then
+                # v1.5: periodic lease renewal — udhcpc_helper uses addr/route
+                # REPLACE, so a renewal re-run is idempotent and safe.
+                timeout "$DT" "$UDHCPC" -i "$IFACE" -s "$HELPER" -q -n -t 3 >/dev/null 2>&1
+                last_renew=$NOW
+                log "lease renewed (ssid=$SS ip=$(lease_ip))"
+            fi
             if [ $down_since -ne 0 ]; then
                 log "RESTORED after $((NOW-down_since))s (peak level L$level, ssid=$SS ip=$(lease_ip))"
                 down_since=0; level=0
             fi
             echo healthy > "$STATEF" 2>/dev/null
+        elif has_ip; then
+            # v1.5: associated + leased but NO default route (the ghost-route
+            # failure). Repair via bounded DHCP re-run every cycle until back;
+            # never reboot, never give up.
+            if [ $down_since -eq 0 ]; then
+                down_since=$NOW; level=0
+                log "NO DEFAULT ROUTE (ssid=$SS ip=$(lease_ip)) — tailnet-blind; repairing"
+            fi
+            timeout "$DT" "$UDHCPC" -i "$IFACE" -s "$HELPER" -q -n -t 3 >/dev/null 2>&1
+            if has_route; then
+                log "DEFAULT ROUTE RESTORED: $(ip route show default 2>/dev/null | head -1)"
+                log "RESTORED after $((NOW-down_since))s (route loss, ssid=$SS ip=$(lease_ip))"
+                down_since=0; level=0
+            else
+                echo "noroute $((NOW-down_since))s" > "$STATEF" 2>/dev/null
+            fi
         else
             timeout "$DT" "$UDHCPC" -i "$IFACE" -s "$HELPER" -q -n -t 3 >/dev/null 2>&1
             if has_ip; then
