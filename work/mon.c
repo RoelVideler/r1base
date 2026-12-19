@@ -392,7 +392,9 @@ static void do_fast(void) {
                             &u, &n, &s, &i, &io, &irq, &sq, &stl);
             if (nf >= 4) {
                 idle = i + (nf >= 5 ? io : 0);
-                tot  = u + n + s + i + idle
+                tot  = u + n + s + idle               /* idle already holds i+io —
+                      * do NOT add i again (double-count inflates tot by idle
+                      * and makes cpu% read ~2x busy on an idle device) */
                        + (nf >= 6 ? irq : 0) + (nf >= 7 ? sq : 0)
                        + (nf >= 8 ? stl : 0);
                 if (pt > 0 && tot >= pt && idle >= pi) {

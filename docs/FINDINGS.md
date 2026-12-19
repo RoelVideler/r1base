@@ -1,6 +1,6 @@
 # Rabbit R1 — Project Findings & State
 
-_Updated 2026-12-17 (session 15: **v4.9 — debug screen at 5 Hz (mon-fast C telemetry + resident btnw button watcher + page-1 double buffer), mic at 1 Hz, WiFi SSID on screen, iPhone hotspot added to the WiFi list on-device; three bugs found and fixed, one via arm64-docker iteration without a flash cycle.)_
+_Updated 2026-12-18 (session 22: **f2fs rollback discovery + sync rule; iOS hotspot findings & F5 end-to-end join verification; shutdown gesture implemented + user-verified (true power-off); netmgr v1 (bounded WiFi recovery ladder) deployed; scan-saturation measurements; country=NL applied. Device: R1Base v4.13 (slot b) = r1walkie 0.3.**)_
 
 **Project goal (user-stated, 2026-12-13):** the R1 becomes a **walkie-talkie terminal for Hermes Agent** —
 voice I/O (mic / speaker / button / LED / screen) on the device; the brain (STT/TTS/LLM) stays on the Mac
@@ -12,7 +12,7 @@ _Device: Rabbit R1, serial `YOUR_R1_SERIAL`, MT6765 (8× Cortex-A53, ~4 GB RAM).
 
 ## TL;DR
 
-**Our distro (now v4.7) is networked, on the tailnet, and wirelessly re-flashable — the R1 needs no USB
+**Our distro (now v4.13) is networked, on the tailnet, and wirelessly re-flashable — the R1 needs no USB
 cable for day-to-day work *or* firmware updates.** It boots, auto-joins WiFi from `/data/r1distro/wifi.conf`,
 takes a DHCP lease via the static `udhcpc_helper`, serves **dropbear on `0.0.0.0:22`** (interactive PTY
 shells work — devpts baked in), and **tailscaled autostarts + keeps it on the tailnet as `r1` @
@@ -26,26 +26,127 @@ Filesystem is **F2FS** (no ext4 in the kernel). **v4.5 adds a startup screen**: 
 verified on device 2026-12-16 (backlight confirmed on by the PWM driver in kmsg); v4.6 keeps the
 screen live (battery, tailnet up/down, wifi mirror) and adds on-device screenshots (`splash shot`);
 v4.7 turns it into a live **debug screen** (10 telemetry lines incl. mic level and button, via the
-`mon` helper).
+`mon` helper). **Since then: v4.10–v4.13 added the R1Base screen prefix, camera-motor control, the CPU-telemetry fix, the screen power policy (r1walkie 0.2) and reserve mode (0.3); the v4.13 WiFi watchdog froze twice in one day — its bounded replacement (`netmgr`) is deployed live and ships in the upcoming v4.14, alongside the user-verified 5-click shutdown gesture (sessions 19–22).**
 
-## Current verified state (v4.5, 2026-12-16)
+## Current verified state (v4.13, 2026-12-18)
 
 | Item | State |
 |---|---|
-| Firmware | kernel `4.19.191-r1metal` build #754 (clang 23.1.3); **slot _a_ = v4.12 (active), slot _b_ = v4.11 (fallback, n-1)** — active alternates per A/B flash |
+| Firmware | kernel `4.19.191-r1metal` build #754 (clang 23.1.3); **slot _b_ = v4.13 (active), slot _a_ = v4.12 (fallback, n-1)** — active alternates per A/B flash |
 | Bootloader | unlocked (`verifiedbootstate=orange`) |
-| Slots | active _a_ (prio 15, marked) / fallback _b_ v4.11 (prio 14) — read `androidboot.slot_suffix` from `/proc/cmdline` for the live one. Pre-flash slot contents backed up on `/data` (sessions 11–18) |
-| Boot | v4.12 boots straight to network: auto-WiFi + SSH at boot, no USB needed; **startup screen on the panel from t≈0.75 s** |
-| Display | **debug screen live at 5 Hz (v4.12; version line reads "R1Base v4.12"; screen power policy: dim 45/255 after 3 min idle, blank after 10 min, wake on any button/wheel/touch, thresholds live in /data/r1distro/power.conf)** — 12 slots: storage/ssh/wifi(SSID)/tailnet, battery (%, V, mA, °C), mem, cpu%+load+temp, mic peak (1 Hz), accelerometer (verified), gyroscope (raw), button count + held state + wheel (resident `btnw`, instant vibration on press), uptime/charger; `mon fast` = one C line, zero awk; `splash multi` page-1 double buffer (tear-free); `splash shot` screenshots |
-| Console | live CDC-ACM gadget; root shell `uid=0` (recovery-only now) |
-| SSH | **dropbear on `0.0.0.0:22`**; ed25519 host key persists on `/data`; 4 keys baked; interactive shells work (devpts baked in) |
-| Tailscale | **on tailnet as `r1` @ R1_TAILNET_IP** (tailscale0 /32); tailscaled 1.104.7 from `/data/tailscale/`, state on `/data`; supervised autostart |
+| Slots | active _b_ (prio 15, marked `0x9F`) / fallback _a_ v4.12 (prio 14) — read `androidboot.slot_suffix` from `/proc/cmdline`. **Pre-marked targets are trusted unconditionally — A/B is NOT a safety net against pre-init image corruption** (lz4 incident, session 20); recovery floor = USB fastboot |
+| Boot | v4.13 boots straight to network: auto-WiFi + SSH at boot, no USB needed; **startup screen on the panel from t≈0.75 s**; home auto-connect verified across multiple boots incl. hard power-cycles |
+| Display | **debug screen live at 5 Hz ("R1Base v4.13"; r1walkie 0.3)** — 12 slots incl. battery (%, V, mA, °C), mic, IMU, buttons, WiFi/SSID, tailnet (⚠ the tailnet line lies when the underlay is gone — honest fix ships in v4.14); screen power policy dim 3 min / blank 10 min, wake on any input (`/data/r1distro/power.conf`, hot-reloaded); `splash shot` screenshots |
+| Power | **reserve mode (v4.13)**: ≤50 % SOC → cpu0–3 offlined, vibration suppressed (`/tmp/reserve`), camera parked 90°; exit ≥55 %; four `reserve_*` knobs in power.conf; verified live. **Shutdown gesture (5 PTT clicks ≤3 s) user-verified 2026-12-18** — true power-off (RB_POWER_OFF accepted; VBUS re-ignition); code in repo btnw, ships in v4.14 |
+| Console | live CDC-ACM gadget; root shell `uid=0`; marker-based runner `work/cons.py` |
+| SSH | **dropbear on `0.0.0.0:22`**; ed25519 host key persists on `/data`; interactive shells work (devpts baked in) |
+| Tailscale | **on tailnet as `r1` @ R1_TAILNET_IP** (tailscale0 /32); tailscaled 1.104.7 from `/data/tailscale/`, state on `/data`; supervised autostart; **re-establishes over a phone-hotspot underlay (verified: 0 % loss, RTT 64–418 ms relay-class)** |
 | Time | RTC-seeded at boot + one-shot NTP (6f2) + `hwclock -w` write-back — verified since v4.4; RTC survives reboots |
-| Logging | `/data/log`: kmsg tail + service stderr, 256 KB rotation — verified since v4.4 |
-| Storage | `/data` = `mmcblk0p45` **f2fs rw** (~106 G free); holds wifi.conf, tailscale state+binaries, boot backups |
-| WiFi | **auto-joins "YOUR_SSID" at boot** (from `/data/r1distro/wifi.conf`, PSK hashed); `udhcpc_helper` sets IP. **MAC randomizes per boot** → tailnet IP is the stable address |
-| Self-flash | **proven via A/B switch** (latest: v4.4@b → v4.5@a, 2026-12-16, poll-1 recovery): write inactive → flip `para` priority (CRC-verified; target marked `0x9F` per the session-7 correction) → `reboot -f`. Tool `tools/ab_flash.py` |
-| Recovery floor | stock `boot_a/dtbo_a/dtbo_b.bin` in `STOCK_BACKUP_DIR/dump/` (hash-verified) + USB fastboot; the other slot (v4.4) is the on-device fallback |
+| Logging | `/data/log`: kmsg tail + service stderr, 256 KB rotation — **kmsg capture unreliable (files can start mid-boot); netmgr writes dedicated `/data/log/wifi.log`** |
+| Storage | `/data` = `mmcblk0p45` **f2fs rw** (~106 G free); **NOT NVRAM across hard power-cuts** — f2fs rolled back ~70 min of writes on 2026-12-18 (session 22); rule: `sync` after every config/tool write |
+| WiFi | auto-joins "YOUR_SSID" at boot; **two networks configured** (home + "YOUR_HOTSPOT_SSID", distinct PSK hashes — identical hashes = the bug that cost the field test); `country=NL` set 2026-12-18 (regdomain; backup `wifi.conf.bak.pre-country`); `wifi-addnet` helper for single-network credential changes (hidden input, hash-only, syncs); **F5 hotspot join verified end-to-end** (session 22) |
+| Network recovery | **v4.13's init.sh 6f3 watchdog is broken** (kill-without-reset + unbounded udhcpc → froze twice, sessions 21–22). Replacement `netmgr` (bounded ladder L1→L2→L3→exhausted-slow-retry, never reboots, SSID-change re-lease) **deployed live at `/data/r1distro/netmgr`, dormant since the 14:40 power cycle** — bakes into the v4.14 image |
+| Self-flash | **proven via A/B switch** (latest: v4.13 → slot _b_, 2026-12-18, sha `e4612f97…`; the lz4-frame-format bootloop + fastboot recovery = session 20): write inactive → flip `para` priority (CRC-verified; target marked `0x9F`) → `reboot -f`. Tool `tools/ab_flash.py` |
+| Recovery floor | stock `boot_a/dtbo_a/dtbo_b.bin` in `STOCK_BACKUP_DIR/dump/` (hash-verified) + USB fastboot (preloader → `FASTBOOT` bytes); the other slot (v4.12) on-device; **manual WiFi heal recipe via console** (session 21, proven 3×, ~15 s) |
+
+## 2026-12-18 (session 22): f2fs rollback, the hotspot mystery, gesture verified, netmgr v1, scan saturation
+
+**f2fs rollback (the day's biggest surprise).** The field "restarts" were PMIC hard power-cuts; `/data`
+lost ~70 minutes of writes to the last f2fs checkpoint: this morning's `wifi-addnet` credential fix
+reverted on disk to the identical-hash bug, `roamtest.sh` + its log + pid vanished, wifi-addnet's
+timestamped backup vanished. Boundary proven by a dropbear.log gap (last entry 08:23, next = the 09:56
+boot); everything written before ~08:30 survived (power.conf 01:36, flash backups 00:46). Tooling root
+cause: **no `sync` after writes.** Fixed: sync in wifi-addnet/wifi-join/roamtest; persistent
+`/data/r1distro/wifi-addnet` copy (ramdisk-only deployments die on reboot); plan ground rule #8. User
+re-added credentials 13:16 (backup + sync present ✓).
+
+**Hotspot mystery — bench evidence + F5 end-to-end verification.** 13:21 scan: hotspot visible
+(ch6/2437, −45 dBm, WPA2-PSK). 13:24: vanished while the supplicant actively scanned. 16:58–17:01:
+blind. 17:02–03: visible again → **F5 test PASSED**: forced join → COMPLETED <15 s → DHCP
+172.20.10.2/3600 → **tailnet ping to the Studio through the hotspot underlay: 3/3, 0 % loss, RTT
+64–418 ms** (DERP-relay class — fine for notifications/PTT bursts, not bulk) → clean restore home.
+iOS rotates the hotspot BSSID per session (harmless; matching is by SSID).
+**User pushback accepted as working premise: the iPhone beacons continuously (Android + Tesla saw it
+when the R1 didn't); stop attributing misses to the phone — R1-side reception is the investigation
+subject.** xray logger (10 s scans): per-scan AP counts vary **9–18** with varying channel sets
+(dwell-limited background scans while associated — normal in a dense area); sightings 22:46:58–
+22:50:29 in bursts, blind 22:53–22:59+ (≥35 cycles); a 300-cycle run was in flight at handoff
+(`/data/log/xray.log`). Scan levers: dwell-per-channel = firmware-fixed (no knob in wpa_supplicant
+v2.12.2 + this driver); adjustable = country/regdomain (**`country=NL` applied 22:49**, backup
+`.pre-country`, association recovered), bgscan cadence, disconnect → full-spectrum scans ⇒ **v4.14
+target-search mode** (test plan §6).
+
+**Shutdown gesture — implemented + USER-VERIFIED (project task board).** btnw ring buffer: 5 deduped
+KEY_POWER presses within any 3 s → vibration feedback (reserve-gated) → kmsg line → `sync()` →
+`RB_POWER_OFF` raw syscall (fallback `poweroff -f`; never reboot, never loop). User bench test
+~14:38: kmsg line present, no "refused" line, device returned with `bootreason=usb` → **true
+power-off** (MT6370 honours RB_POWER_OFF; VBUS re-ignition powers on). Hot-swap died with the power
+cycle (ramdisk) — ships in v4.14. Negative test (4 clicks) not explicitly run.
+
+**netmgr v1 — deployed (dormant at handoff).** Bounded recovery state machine replacing the frozen
+6f3 watchdog: L1 supplicant restart / L2 interface reset (bounded wait + kill -9 fallback) / L3 radio
+power-cycle (`/dev/wmtWifi` 0→1) / exhausted → slow-retry + loud logging, **never reboots** (user
+decision); COMPLETED-without-IP → bounded udhcpc; SSID change → flush + re-lease (fixes the
+stale-IP/tailnet-dark failure); every call `timeout`-bounded; hot-reload config
+`/data/r1distro/net.conf` (bench-aggressive values in place; production defaults documented inside).
+Ran healthy 13:37→14:40 power cycle. **F1/F2 fault-injection tests pending user approval** (a prior
+attempt hit the consent gate — nothing run; gate timeout = stop, not retry).
+
+**Also:** pstore/ramoops — the kernel cmdline HAS ramoops params (stock MTK inheritance:
+`ramoops.mem_address=0x47c90000 ramoops.mem_size=0xe0000 …`) but our initramfs never mounts pstore →
+panic/brown-out post-mortems currently impossible; v4.14 action: mount + copy records to /data.
+Unattended DHCP lease change (~22:50, no visible udhcpc run — minor, unexplained).
+`wpa_supplicant` (update_config=1) rewrote wifi.conf globals (`dik_cipher`/`dik` lines appeared) —
+harmless; wifi-addnet preserves them.
+
+## 2026-12-18 (session 21): field WiFi failure forensics — the watchdog freeze, manual heal, wifi-addnet
+
+User took the R1 field-testing: never joined the iPhone hotspot, never rejoined home WiFi, two
+restarts didn't help (car + Android + Tesla saw the hotspot fine). Tailnet dark ~34 min at first
+check. USB-console forensics: uptime 22366 s; `wlan0 state DOWN`; `wpa_state=INTERFACE_DISABLED`;
+**udhcpc (pid 2259) parent = 478 = the init.sh 6f3 watchdog subshell, frozen ~2 h on the unbounded
+synchronous `udhcpc`** — the watchdog fired once and wedged; nothing retried afterwards, at home
+included. Second defect: wifi.conf carried **identical PSK hashes** for both networks (WPA hashes
+derive from password AND SSID → the hotspot entry could never authenticate). Third: the screen's
+tailnet line lies (mon.c ~464-472: "up" whenever tailscale0 holds an AF_INET address, underlay or
+not). **Manual heal recipe (proven 3×, ~15 s):** kill watchdog subshell + udhcpc + supplicant →
+`ip link down/up` → fresh supplicant → COMPLETED in 6–8 s → `timeout 20 udhcpc` → lease → tailnet.
+Built **`wifi-addnet`** (single-network replace by SSID, hidden PSK input, hash-only storage,
+timestamped backup, live RECONFIGURE; contrast wifi-join = whole-config rewrite — never use it to
+add a second network). awk replace logic fixture-tested (replace + append cases). roamtest 15 s
+logger deployed for the field run. The watchdog fix itself = netmgr (session 22), ships in v4.14.
+
+## 2026-12-18 (session 20): v4.13 = r1walkie 0.3 — reserve mode verified; the lz4 bootloop; A/B marking Model 1 proven
+
+**Reserve mode (user spec: "cutting off the lower 50 % … no vibrate, no camera and only the slower
+cores"):** enter ≤50 % SOC, exit ≥55 % (hysteresis knob); offlines cpu0–3; `/tmp/reserve` suppresses
+vibration (btnw gates); camera parks 90°; four `reserve_*` knobs in power.conf, hot-reloaded.
+Verified live (threshold 95 → `online=4-7` + flag; back to 50 → restored; kmsg ENTERED/EXITED
+lines). **The lz4 incident:** ramdisk compressed with frame format (`lz4 -f -9`, magic `04224d18`)
+→ kernel panics during decompression → **bootloop** (preloader `READY` spam, stale splash, dark
+repeats). A/B did NOT save it: the flashed target was pre-marked `0x9F` → LK activates it
+unconditionally, `tries` never count → recovery = user-entered fastboot → `fastboot flash boot_b`
+with legacy lz4 (`-l -9`, magic `02214c18`) → healthy in ~20 s. Hardening: `pack_r1distro.py` now
+ASSERTS the legacy magic. `mark_slot.c` comment corrected (it wrongly claimed "an early kernel panic
+still falls back") — this incident empirically confirms **Model 1 (marked = trusted, no counting)**
+of `docs/research/ab-rollback-semantics.md`. v4.13 image: 17,395,712 B, sha `e4612f97…`, slot _b_ active,
+slot _a_ = v4.12 fallback.
+
+## 2026-12-17/18 (session 19): the power-offs root-caused — IR-degraded pack, not capacity; reserve design
+
+Two unexplained field power-offs (battery read >40 %, voltage "not that low" — user pushback that
+drove the investigation). Evidence: gauge `charge_full`=1010 mAh vs 1000 design, cycle_count=1,
+health=Good → **capacity intact**; kmsg.log.1 held exactly two successful boots (no crash records;
+no ramoops/pstore wired). Controlled burns on battery with auto-abort: CPU-only (8× `yes`, 4 min)
+SURVIVED (floor 3.404 V, −650…−770 mA, 47→62 °C); **CPU + camera stepper + vibration KILLED the
+device at 56 %** — last trace `2672.75 3398000 -484300 56 35700 46200 1484000 846000`, minV 3.233 V,
+minI −927 mA, sawtooth ~3.47 V@390 mA ↔ ~3.23 V@650–730 mA at 0.6–0.9 s period. Verdict: **high
+internal resistance (~0.7–0.9 Ω) → terminal-voltage collapse → PMIC brown-out.** iFixit photo
+(vision-analyzed) corrected the capacity story: cell `C1525A1-PT304747`, 1000 mAh design, FFC plug
+connector (no soldering → replacement path exists; commercial sourcing UNVERIFIED). Thermal zones:
+battery trip0 49 °C, CPU 117 °C — heat not implicated. Core offlining proven reversible (cpu0–3).
+Mitigation shipped as reserve mode (session 20). PMIC cutoff threshold itself never directly
+measured; the two original field deaths assumed same mechanism (unverified).
 
 ## 2026-12-12 (sessions 3–4): v4.2 networked boot → Tailscale tailnet → self-flash proven
 
@@ -739,7 +840,9 @@ busybox lacks a `crc32` applet — mark_slot computes it in C.
   under a sentinel-gated supervised wrapper. Boot-failure protection: userspace
   appliance cannot bootloop; LK retry cap + post-boot marking cover kernel flashes;
   RESTART2 "bootloader" = buttonless software fastboot. Plan: `docs/research/r1walkie-appliance-plan.md`.
-- **2026-12-17 (session 13)**: r1walkie versioning — development versions start at **0.x** (0.1, 0.2, …); **1.0+ only once the appliance has the full expected functionality set, working well**. The base r1distro keeps its own independent version line (currently v4.7).
+- **2026-12-17 (session 13)**: r1walkie versioning — development versions start at **0.x** (0.1, 0.2, …); **1.0+ only once the appliance has the full expected functionality set, working well**. The base r1distro keeps its own independent version line (currently v4.13).
+
+- **2026-12-17/18 (sessions 19–22)**: reserve mode as the brown-out mitigation (user spec: lower-50 % cutoff, no vibrate/camera, slow cores only). **No automatic reboot as a WiFi last resort** (user decision) — escalation ends at radio power-cycle + logging; manual power/reboot via the R1Walkie UI (+ the verified 5-click shutdown gesture). **`/data` is not NVRAM** — sync after every config/tool write; persistent tools live on /data, never ramdisk-only. Credentials never leave the device (wifi-addnet hidden input; hash-only storage). Ramdisk = LZ4 legacy only (frame format = bootloop; asserted in pack). **Working premise (user, 2026-12-18): the iPhone hotspot beacons continuously — investigate R1-side reception, not the phone.** netmgr replaces the init.sh WiFi watchdog in v4.14.
 
 ## Tooling
 
@@ -759,9 +862,23 @@ busybox lacks a `crc32` applet — mark_slot computes it in C.
   "bootloader")`. Push to `/tmp` + run to enter fastboot from a live distro.
 - **`work/send_file.py`** — base64-chunked serial file push (raw termios CDC-ACM, no pyserial);
   md5-verifies on device; `stty -echo` + CSI-strip + Ctrl-C recovery.
-- **`work/console.py`** — raw-termios CDC-ACM console client (single bounded command; keep commands
-  simple — compound commands once hung it).
-- **`work/mark_slot.c`** (+ `/sbin/mark_slot`) — static aarch64 A/B slot marker (see A/B section).
+- **`work/cons.py`** — the console driver to use: marker-based runner (`__B<tag>__`/`__E<tag>_rc<N>`,
+  echo-safe regex, per-command timeout, `[rc=N]` verdict). Usage: `python3 work/cons.py 30 'cmd'`.
+- **`work/console.py`** — the older single-shot CDC-ACM client (superseded by cons.py; hangs on
+  compound commands).
+- **`/data/r1distro/netmgr`** (+ `net.conf`) — bounded WiFi recovery state machine (v4.14 core;
+  ladder L1→L3→exhausted-slow-retry, never reboots, SSID-change re-lease; repo copy
+  `init/sbin/netmgr`). **Dormant at handoff** — re-deploy before fault tests.
+- **`/data/r1distro/wifi-addnet`** — single-network WiFi credential helper (hidden PSK input,
+  hash-only storage, timestamped backup, `sync`, live RECONFIGURE). Repo copy
+  `init/sbin/wifi-addnet`. Never use wifi-join to add a SECOND network (rewrites the
+  whole config).
+- **Experiment loggers (bench, `/data/r1distro/`):** `xray.sh`/`xray-long.sh` (10 s scan-visibility
+  logger → `/data/log/xray.log`), `roamtest.sh` (15 s wifi-state sampler), `f5-watch.sh` (hotspot
+  catch → forced join → lease → tailnet-ping → restore). Host scratch copies in
+  the agent scratch dir.
+- **`work/mark_slot.c`** (+ `/sbin/mark_slot`) — static aarch64 A/B slot marker (see A/B section;
+  comment corrected 2026-12-18: pre-marked targets get NO automatic fallback — session 20).
 - **`work/wifi_power.c`** (+ `/sbin/wifi_power`) — static aarch64 MediaTek gen4m radio power-on.
 - **`r1` CLI** (official flasher): `r1-419/tools/r1`. **Not usable for our image** (builds r1metal's
   own + writes the inactive slot).
@@ -778,7 +895,7 @@ busybox lacks a `crc32` applet — mark_slot computes it in C.
 
 - `work/build_cpio.py` — Python newc cpio writer (matches r1metal `cpio.rs`; embeds dev nodes).
 - `work/pack_r1distro.py` — packs boot.img onto the r1metal base (`r1-66/prebuilt/r1metal-boot.img`),
-  swapping only the ramdisk; self-tests + re-parse asserts. **`OUT` currently = v4.2.**
+  swapping only the ramdisk; self-tests + re-parse asserts. **Asserts legacy lz4 magic since session 20; `OUT` tracks the image being built.**
 - `work/pack_boot.py` — `BootImage` class (page-aligned sections, SHA1 id).
 - `work/splash.c` + `work/build-splash.sh` + `work/spleen/` — v4.5 startup-screen helper
   (static aarch64 musl; Spleen 12x24 PSF2 font staged to `/etc/`; binary + font staged into
@@ -792,35 +909,43 @@ busybox lacks a `crc32` applet — mark_slot computes it in C.
   libskarnet.so.2.16, libapk.so.3.0.0 + the **wpa_supplicant closure: libnl-3.so.200,
   libnl-genl-3.so.200, libpcsclite.so.1, libdbus-1.so.3**.
 - `initramfs/root/root/.ssh/authorized_keys` — 4 keys, 0600/0700.
-- `initramfs/initramfs.cpio` (559 entries) + `initramfs.lz4` (8,350,907 B, `02214c18`).
-- **`bootimg/r1distro-v4.2-boot.img` — THE IMAGE CURRENTLY ON SLOT _b_** (17,252,352 B, sha256
-  `5f03f191…9f5f`). On-device backup of the running boot_b: `/data/boot_b.v42.img`. Superseded:
-  `r1distro-v4.1-boot.img` (`567cd511…da30b`), `r1distro-v4-boot.img` (`7bbc4545…`),
-  `r1distro-v3-boot.img` (`3a327aa9…`).
+- `initramfs/initramfs.cpio` (563 entries, 16,302,592 B) + `initramfs.lz4` (8,495,041 B, **legacy
+  `02214c18` — frame format `04224d18` panics the kernel pre-init; `pack_r1distro.py` asserts this**).
+- **`bootimg/r1distro-v4.13-boot.img` — THE IMAGE CURRENTLY ON SLOT _b_** (17,395,712 B, sha256
+  `e4612f97…`). Slot _a_ = v4.12 fallback. On-device slot backups: `/data/r1distro/backups/`.
+  Superseded (history): v4.12 (`52d70da3…`), v4.11, v4.10 (`5b6eed5c…`), v4.9, v4.8, v4.7,
+  v4.5 (`cb9f9466…`), v4.3, v4.2 (`5f03f191…9f5f`, on-device backup was `/data/boot_b.v42.img`), …
+- ⚠ The v4.2-era lines above are historical. **Always rebuild cpio → lz4-legacy → pack after source
+  changes** — packing a stale `initramfs.lz4` once produced a sha-identical "new" image (session 20).
 - `work/ts-bin/{tailscaled,tailscale}` — static arm64 Tailscale 1.104.7 (extracted via Docker);
   deployed to device `/data/tailscale/` with its persisted state.
 
 ## Next steps
 
-- [x] Boot our own OS to a root console (v3). **Done 2026-12-12.**
-- [x] Persistent SSH + self-marking A/B boot (v4.1). **Done 2026-12-12.**
-- [x] WiFi join + boot auto-connect (v4.2) — `wifi.conf` on `/data`, `udhcpc_helper` sets IP. **Done.**
-- [x] **Tailscale** — on tailnet as `r1` @ R1_TAILNET_IP, state on `/data`. **Done 2026-12-12.**
-- [x] **Wireless self-flash PROVEN (A/B slot-switch, BOTH directions)** — the eMMC WP-locks the active slot; write the
-      inactive slot + flip `para` priority + `reboot -f`. Tool `tools/ab_flash.py` (live-verified a→b). **Done 2026-12-13.**
-- [x] **v4.3:** devpts mount + tailscaled autostart baked into init.sh (+ `/etc/r1distro-version` marker).
-      **Done — v4.3 running; A/B slot-switch proven in both directions.**
-- [x] **First real wireless flash:** v4.2@b → v4.3@a over tailnet, no USB; returned networked with
-      interactive SSH (PTY) + tailscale autostart. **Done 2026-12-13 — the R1 runs disconnected from the
-      Studio.**
-- [ ] Note: **wlan0 MAC varies per boot** — use the tailnet 100.x address, not the LAN IP.
-- [x] **Flash v4.5** — done 2026-12-16: slot _a_, poll-1 recovery; splash + backlight verified
-      in kmsg (panel content: user eyeballs).
-- [ ] **r1walkie appliance v1**: scaffold the Rust daemon per `docs/research/r1walkie-appliance-plan.md`
-      (Rust decided 2026-12-16; /data placement, sentinel-gated supervision).
-- [ ] Then: F2FS rootfs proper, local AI client → oMLX + Hermes gateway over the tailnet.
-- [ ] Power/battery discipline — r1metal's docs (`power.md`, `sleep.md`) carry the numbers.
-- [ ] Keep a known-good slot before any experimental flash (A/B safety net).
+- [x] Boot our own OS → console, persistent SSH + A/B self-marking, WiFi auto-join, Tailscale,
+      wireless A/B self-flash (both directions), v4.3 → v4.13 (screen, telemetry, power policy,
+      reserve mode). **All done — sessions 1–22.**
+- [ ] **R1Base v4.14 (= r1walkie 0.4):** init.sh — boot-path `ip link up` + 60 s association
+      window; 6f3 watchdog → netmgr; mon.c honest tailnet line; bake netmgr + wifi-addnet +
+      gesture btnw into the image; consider pstore mount (ramoops params exist in the cmdline;
+      nothing is mounted → panic capture currently impossible). Build → flash → verify.
+- [ ] **F1/F2 fault-injection tests** on the bench (user approval required — consent gate applies)
+      — netmgr heal + freeze-detector; then F4/F6/F7 per the test plan. Re-deploy netmgr first
+      (dormant since the 14:40 power cycle).
+- [ ] **Hotspot dwell test (proposed):** join the iPhone hotspot, stay associated 30–60 min, log
+      state — proves walkie standby over hotspot (F5 proved the join).
+- [ ] **Publish v4.13/0.3 + v4.14/0.4** (sanitise + leak check; diff clone vs local tree first).
+- [ ] **r1walkie appliance scaffold** (the appliance workstream): Rust daemon
+      per `research/r1walkie-appliance-plan.md` — sentinel + supervised wrapper + crash-loop
+      auto-disable first, then audio bring-up (PTT hold → pcmC0D1c → stream), then UI takeover
+      (absorbing btnw responsibilities incl. gesture + reserve gating).
+- [ ] WiFi reception investigation close-out: read the completed 300-cycle xray run; under the
+      user's premise (phone beacons continuously), pursue bgscan / target-search mode / driver
+      inspection if R1-side misses persist.
+- [ ] Housekeeping: clean /data test artifacts after the WiFi investigation closes (voltlog/burn/
+      roamtest/xray/f5-watch files + logs).
+- [ ] Keep a known-good slot before any experimental flash (A/B floor) — and remember the lz4
+      lesson: a pre-marked bad target has NO automatic fallback (session 20).
 
 ## Key file locations
 

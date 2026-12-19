@@ -1,0 +1,96 @@
+#!/bin/sh
+# wifi-join — interactive WiFi join for the R1 distro.
+#   1. makes sure the radio is on (wifi_power) and wlan0 is up
+#   2. scans and lists the networks in range
+#   3. asks for the SSID, then the PSK (hidden input)
+#   4. associates via wpa_supplicant and takes a DHCP lease
+#   5. saves the config to /data so init reconnects on every boot
+# Usage: wifi-join [ssid]
+
+IFACE=wlan0
+R1D=/data/r1distro
+CONF=$R1D/wifi.conf
+WPACTL=/var/run/wpa_supplicant
+WPA_LOG=/tmp/wpa-supp.log
+UDHCPC_SCRIPT=/sbin/udhcpc_helper
+
+log() { echo "[wifi-join] $*"; }
+
+# ---- radio on / wlan0 present -------------------------------------------------
+if [ ! -d "/sys/class/net/$IFACE" ]; then
+    log "wlan0 missing — powering the radio on"
+    /sbin/wifi_power >/dev/null 2>&1
+    i=0
+    while [ ! -d "/sys/class/net/$IFACE" ] && [ $i -lt 30 ]; do
+        sleep 0.5; i=$((i + 1))
+    done
+fi
+[ -d "/sys/class/net/$IFACE" ] || { log "ERROR: $IFACE never appeared"; exit 1; }
+/sbin/ip link set "$IFACE" up 2>/dev/null
+
+# ---- supplicant up for scanning ------------------------------------------------
+mkdir -p "$WPACTL"
+if ! /sbin/wpa_cli -p "$WPACTL" ping >/dev/null 2>&1; then
+    /sbin/wpa_supplicant -B -Dnl80211 -i"$IFACE" -C"$WPACTL" 2>/dev/null
+    sleep 1
+fi
+
+# ---- scan ----------------------------------------------------------------------
+log "scanning…"
+/sbin/wpa_cli -p "$WPACTL" scan >/dev/null 2>&1
+sleep 4
+log "networks heard (bssid freq rate signal flags ssid):"
+/sbin/wpa_cli -p "$WPACTL" scan_results 2>/dev/null
+
+# ---- SSID ----------------------------------------------------------------------
+SSID="$1"
+[ -n "$SSID" ] || { printf "SSID: "; read SSID; }
+[ -n "$SSID" ] || { log "ERROR: no SSID given"; exit 1; }
+
+# ---- PSK (hidden input) --------------------------------------------------------
+printf "PSK (leave blank for an open network): "
+stty -echo 2>/dev/null
+read PSK
+stty echo 2>/dev/null
+echo
+
+# ---- write the config ----------------------------------------------------------
+mkdir -p "$R1D"
+{
+    echo "ctrl_interface=$WPACTL"
+    echo "update_config=1"
+    if [ -z "$PSK" ]; then
+        printf 'network={\n\tssid="%s"\n\tkey_mgmt=NONE\n}\n' "$SSID"
+    else
+        /sbin/wpa_passphrase "$SSID" "$PSK" 2>/dev/null | grep -v '#psk='
+    fi
+} > "$CONF"
+sync   # f2fs: hard power-cuts lose unflushed /data writes (observed 2026-12-18)
+log "config saved to $CONF"
+
+# ---- associate with the real config -------------------------------------------
+/sbin/wpa_cli -p "$WPACTL" terminate >/dev/null 2>&1
+sleep 1
+/sbin/wpa_supplicant -B -Dnl80211 -i"$IFACE" -c"$CONF" 2>/dev/null
+log "associating with '$SSID'…"
+i=0; ASSOC=""
+while [ $i -lt 25 ]; do
+    /sbin/wpa_cli -p "$WPACTL" status 2>/dev/null | grep -q 'wpa_state=COMPLETED' && { ASSOC=1; break; }
+    sleep 1; i=$((i + 1))
+done
+if [ -z "$ASSOC" ]; then
+    log "WARNING: association did not complete — check SSID/PSK + signal, then re-run wifi-join"
+    exit 1
+fi
+log "associated."
+
+# ---- DHCP ----------------------------------------------------------------------
+log "requesting a lease…"
+/sbin/udhcpc -i "$IFACE" -s "$UDHCPC_SCRIPT" -q -n -t 8 >/dev/null 2>&1
+IP=$(/sbin/ip addr show "$IFACE" 2>/dev/null | awk '/inet /{sub("/.*", "", $2); print $2; exit}')
+if [ -n "$IP" ]; then
+    log "connected — IPv4 ${IP}"
+    log "you can now reach the box:  ssh root@${IP}"
+else
+    log "WARNING: no IPv4 after DHCP — check the access point / signal"
+fi

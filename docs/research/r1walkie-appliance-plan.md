@@ -115,3 +115,38 @@ system-wide. v1 ingredient lifts per the reuse map's recommended set: `base` + `
 We go to **1.0 only once the appliance has the full functionality we expect from it,
 working well**. The base (r1distro) keeps its own independent version line (v4.x) —
 the two never share numbers.
+
+**Clarification (2026-12-17, user): the UI belongs to r1walkie and counts on the 0.x
+line — the 4.x line is r1base only.** The debug screen is UI, so its feature line is
+**r1walkie 0.1** (the first UI version), even though its code is temporarily hosted in
+r1base's ramdisk (a base-side debug channel that works without the appliance). The base
+image itself keeps its v4.x version (the screen ships inside it); UI code ownership moves
+to r1walkie when the appliance takes over the UI.
+
+---
+
+## 2026-12-18 delta (post-field-test additions the appliance must respect)
+
+- **Shutdown gesture (verified 2026-12-18):** 5 PTT clicks ≤3 s → clean power-off lives in base
+  `btnw` (ships in R1Base v4.14; RB_POWER_OFF = true off, VBUS re-ignition powers on). The
+  appliance's input handling inherits it, and the R1Walkie UI must expose **manual power/reboot
+  controls** — user decision: no automatic reboots, ever, as a network last resort.
+- **Reserve mode gates motors:** `/tmp/reserve` exists below 50 % SOC (v4.13) — the appliance's
+  actuator layer must honour it (the IR-degraded pack cannot supply motor transients; brown-out
+  floor measured ~3.23 V @ ~927 mA).
+- **Network layer is base-owned:** `netmgr` (v4.14) owns WiFi recovery (bounded ladder, never
+  reboots, SSID-change re-lease, target-search mode). The appliance *consumes* connectivity —
+  no parallel WiFi logic in the daemon.
+- **`/data` is not NVRAM:** hard power-cuts roll f2fs back to the last checkpoint (~70 min of
+  writes lost 2026-12-18). Anything the appliance writes that matters (config, state, logs) must
+  `sync`; assume unflushed writes can vanish.
+- **Hotspot field reality (open investigation):** the user's data (Android + Tesla saw the iPhone
+  hotspot when the R1 didn't) makes R1-side reception the working suspect — per-scan AP visibility
+  measurably varies 9–18 in a dense area (dwell-limited background scans). Working premise: the
+  phone beacons continuously. The appliance's connection UX should assume discovery can be slow;
+  once associated, the link is stable (F5 verified: join <15 s, tailnet works over the hotspot at
+  relay-class latency 64–418 ms).
+- **Input handling lives in base `btnw` until the UI takeover:** press counting, 100 ms dedup
+  (KEY_POWER is dual-reported), wheel edges, touch → `/tmp/input.act` activity stamps, vibration
+  pulses (reserve-gated), shutdown-gesture detection, and the poller's restart-on-death contract.
+  Supersede deliberately when the appliance takes over the UI.

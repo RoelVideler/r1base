@@ -20,7 +20,7 @@ export HOME=/root
 klog() { echo "[init] $*" > /dev/kmsg 2>/dev/null; }
 
 # distro version marker — queryable over SSH: cat /etc/r1distro-version
-echo "R1Base v4.12" > /etc/r1distro-version 2>/dev/null
+echo "R1Base v4.13" > /etc/r1distro-version 2>/dev/null
 
 # ---- 1. minimal pseudo-filesystems -------------------------------------------------
 mount -t proc   proc   /proc          2>/dev/null
@@ -182,6 +182,17 @@ screen_dim_level=45
 # floors cannot go lower; ceilings are untouched by this file. Applied at boot.
 cpu0_min_freq=900000
 cpu4_min_freq=400000
+# Reserve mode (v4.13, r1walkie 0.3): the pack's internal resistance is high
+# enough that motor+CPU transients (>~600 mA) drag VBAT under the PMIC cutoff and
+# hard-power-off. Below reserve_threshold% SOC the device sheds both motors
+# (vibration + camera) and offlines the fast cluster cpu0-3, so it keeps notifying
+# on the slow cores without collapsing VBAT. Exit at threshold+hysteresis.
+# reserve_offline_fast=0 keeps cpu0-3 online (then set reserve_cpu4_max to cap the
+# slow cluster instead). 0 disables a stage. Applied live by the poller.
+reserve_threshold=50
+reserve_hysteresis=5
+reserve_offline_fast=1
+reserve_cpu4_max=0
 PCEOF
     klog "power: /data/r1distro/power.conf seeded with defaults"
 fi
@@ -379,7 +390,7 @@ if [ "$SPLASH" = 1 ]; then
     klog "btnw: button watcher started (press -> vibration)"
 fi
 if [ "$SPLASH" = 1 ]; then
-( n=0 sl2="wifi: connected" last_bl=255
+( n=0 sl2="wifi: connected" last_bl=255 in_reserve=0 CAMM=/sys/devices/platform/step_motor_ms35774/orientation
   BL=/sys/class/leds/lcd-backlight/brightness
   BLMAX=255; read -r BLMAX < /sys/class/leds/lcd-backlight/max_brightness 2>/dev/null
   while true; do
@@ -391,14 +402,45 @@ if [ "$SPLASH" = 1 ]; then
       # (standby = zero spawns) but keeps this loop + the btnw liveness check alive
       # — btnw is the wake source. Any input restores full brightness next cycle.
       dim_a=180 blk_a=600 dim_l=45
+      rsv_th=50 rsv_hyst=5 rsv_off=1 rsv_c4max=0
       if [ -r "$PCONF" ]; then
           while IFS='=' read -r k v || [ -n "$k" ]; do
               case "$k" in
                   screen_dim_after)   v=${v%%[!0-9]*}; [ -n "$v" ] && dim_a=$v ;;
                   screen_blank_after) v=${v%%[!0-9]*}; [ -n "$v" ] && blk_a=$v ;;
                   screen_dim_level)   v=${v%%[!0-9]*}; [ -n "$v" ] && dim_l=$v ;;
+                  reserve_threshold)    v=${v%%[!0-9]*}; [ -n "$v" ] && rsv_th=$v ;;
+                  reserve_hysteresis)   v=${v%%[!0-9]*}; [ -n "$v" ] && rsv_hyst=$v ;;
+                  reserve_offline_fast) v=${v%%[!0-9]*}; [ -n "$v" ] && rsv_off=$v ;;
+                  reserve_cpu4_max)     v=${v%%[!0-9]*}; [ -n "$v" ] && rsv_c4max=$v ;;
               esac
           done < "$PCONF"
+      fi
+      # ---- reserve power mode (v4.13, r1walkie 0.3) ----
+      # High-IR pack browns the PMIC under motor+CPU transients. Below
+      # reserve_threshold% SOC: drop to the slow cluster, shed both motors, raise
+      # /tmp/reserve (btnw skips vibration). Still notifies (wifi/tailscale/screen).
+      # Hysteresis (exit = threshold+hysteresis) prevents flapping at the boundary.
+      rsv_exit=$((rsv_th + rsv_hyst))
+      soc=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null)
+      case "$soc" in ''|*[!0-9]*) soc=100 ;; esac
+      if [ "$in_reserve" = 0 ] && [ "$soc" -le "$rsv_th" ]; then
+          in_reserve=1
+          if [ "$rsv_off" != 0 ]; then
+              for c in 0 1 2 3; do echo 0 > /sys/devices/system/cpu/cpu$c/online 2>/dev/null; done
+          fi
+          [ "$rsv_c4max" != 0 ] && echo "$rsv_c4max" > /sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq 2>/dev/null
+          echo 90 > "$CAMM" 2>/dev/null
+          : > /tmp/reserve
+          klog "reserve: ENTERED soc=${soc}% (<=${rsv_th}) slow-cores-only, motors off"
+      elif [ "$in_reserve" = 1 ] && [ "$soc" -ge "$rsv_exit" ]; then
+          in_reserve=0
+          if [ "$rsv_off" != 0 ]; then
+              for c in 0 1 2 3; do echo 1 > /sys/devices/system/cpu/cpu$c/online 2>/dev/null; done
+          fi
+          [ "$rsv_c4max" != 0 ] && echo 1600000 > /sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq 2>/dev/null
+          rm -f /tmp/reserve
+          klog "reserve: EXITED soc=${soc}% (>=${rsv_exit}) fast-cluster restored"
       fi
       read -r up_s _ < /proc/uptime 2>/dev/null || up_s=0
       up_s=${up_s%%.*}; [ -n "$up_s" ] || up_s=0

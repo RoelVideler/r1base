@@ -5,8 +5,13 @@
 //
 // Why this exists: LK falls back to the other slot after `tries` unsuccessful boots.
 // r1metal marks its slot good once userspace is up; our init must do the same or the
-// distro falls back to r1metal after ~7 boots. Marking only runs from init, so an early
-// kernel panic still falls back — the r1metal safety net stays intact.
+// distro falls back to r1metal after ~7 boots.
+// CAVEAT (learned 2026-12-18, boot loop): "an early panic still falls back" holds
+// only for UNMARKED slots. ab_flash pre-marks its target 0x9F to force LK activation
+// (LK skips hand-written unmarked targets) — and LK then trusts a marked slot
+// unconditionally: a pre-init kernel panic boot-loops forever with tries never
+// counting (para observed byte-identical through a ~90-min loop). Recovery floor for
+// that case = USB fastboot + the untouched other slot.
 //
 // Control block: para (/dev/mmcblk0p2) @ 0x800, 32 bytes.
 //   @4  magic 0x42414342 ("BCAB")   @9 slot_count (low 3 bits)

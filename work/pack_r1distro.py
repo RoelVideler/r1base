@@ -39,6 +39,17 @@ if not rt:
     print("  MISMATCH — aborting."); sys.exit(1)
 
 new_ramdisk = open(RAMDISK, "rb").read()
+
+# HARD GATE (added 2026-12-18 after a boot loop): this kernel only unpacks
+# LZ4-LEGACY ramdisks — r1metal's lz4_legacy.rs format, magic 0x184C2102
+# (bytes 02 21 4c 18). Frame-format lz4 (`lz4 -f`, magic 04 22 4d 18) panics
+# the kernel during decompression BEFORE init runs — and the A/B fallback does
+# NOT catch it (ab_flash pre-marks the target slot, and LK trusts marked slots
+# unconditionally: tries never count, no demotion). Compress with:
+#   lz4 -l -9 initramfs.cpio initramfs.lz4     (note: -l, NOT -f!)
+assert new_ramdisk[:4] == bytes.fromhex("02214c18"), (
+    "ramdisk is not LZ4-legacy (magic %s) — recompress with: "
+    "lz4 -l -9 initramfs.cpio initramfs.lz4" % new_ramdisk[:4].hex())
 print(f"\n=== swapping ramdisk ===")
 print(f"  base ramdisk   : {len(base.ramdisk):,} B  magic={base.ramdisk[:4].hex()}")
 print(f"  our ramdisk    : {len(new_ramdisk):,} B  magic={new_ramdisk[:4].hex()} (lz4 legacy)")

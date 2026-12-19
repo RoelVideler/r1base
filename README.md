@@ -7,7 +7,8 @@ The device boots a small busybox-initramfs distro on top of **r1metal's proven 4
 (kernel/dtb/cmdline byte-identical to their release boot.img; only the ramdisk is ours). Out of
 the box you get:
 
-- **USB console** — CDC-ACM serial gadget (1d6b:0104) + respawned shell; pstore/ramoops captures panics
+- **USB console** — CDC-ACM serial gadget (1d6b:0104) + respawned shell; the kernel cmdline carries
+  stock ramoops parameters but pstore is not yet mounted in the initramfs (panic capture lands with v4.14)
 - **WiFi auto-join** at boot (wpa_supplicant + a static udhcpc helper; config lives on `/data`)
 - **SSH** (dropbear, host key persisted on `/data`, PTY/devpts support)
 - **Tailscale** (tailscaled autostart with persistent state — the stable remote address; the
@@ -16,8 +17,9 @@ the box you get:
 - **Time sync** — one-shot NTP (two peers, bounded ≤12 s worst case) + RTC write-back before
   tailscaled starts; every step non-fatal (on-device verified 2026-12-14, incl. RTC survival
   across reboots)
-- **Service supervision** — dropbear (`-F -E`) and tailscaled run under restart wrappers; a
-  WiFi watchdog re-associates + re-DHCPs on link loss
+- **Service supervision** — dropbear (`-F -E`) and tailscaled run under restart wrappers; a bounded
+  WiFi-recovery state machine (`netmgr`, v4.14) re-associates + re-DHCPs on link loss — replacing
+  the v4.4–v4.13 watchdog, which froze twice in one day on an unbounded synchronous DHCP call
 - **Persistent logging** — kernel-log tail (via `cat /dev/kmsg`; the busybox `read` builtin
   fails on it) + service stderr into `/data/log`, 256 KB cap with rotation
 - **Wireless A/B self-flash** (`tools/ab_flash.py`) — write the *inactive* boot slot over the
@@ -108,10 +110,22 @@ Run the `work/` scripts from the repo root.
 ## Verified status
 
 On-device verified: console, WiFi auto-join, SSH + PTY, tailscale node persistence across
-reboots, and wireless A/B self-flash in **both** directions. Known quirks (plain `reboot`
-swallowed, WiFi MAC randomization, active-slot write protection) are documented in FINDINGS.
-v4.12 (live debug screen at 5 Hz, version line reads "R1Base v4.12"; screen power policy: dim after 3 min idle / blank after 10 min, wake on any input, thresholds live in /data/r1distro/power.conf; CPU floors already at OPP minima — applied from the same file at boot: 12 telemetry lines incl. battery V/mA, memory, CPU, mic, accelerometer, gyroscope, button count + instant vibration feedback; WiFi SSID; on-device screenshot mechanism; time sync, service supervision, persistent logging) is on-device verified The debug screen is UI: it is versioned on the **r1walkie** 0.x line (current: 0.1) and hosted in this image until the appliance takes over the UI.
-(2026-12-14), including RTC survival across reboots.
+reboots, wireless A/B self-flash in **both** directions, tailnet reachability through a phone
+hotspot underlay, and a true software power-off (5-click gesture). Known quirks (plain `reboot`
+swallowed, WiFi MAC randomization, active-slot write protection, **pre-marked slots get no
+automatic rollback**, `/data` f2fs loses unflushed writes across hard power-cuts — `sync` after
+writes) are documented in FINDINGS.
+
+The live image is **R1Base v4.13** (= r1walkie 0.3): 5 Hz debug screen (12 telemetry lines incl.
+battery V/mA/°C, memory, CPU, mic, accelerometer, gyroscope, button count + instant vibration;
+WiFi SSID; uptime/charger; on-device screenshots), screen power policy (dim 3 min / blank 10 min
+idle, wake on any input, thresholds live in /data/r1distro/power.conf), CPU floors at OPP minima,
+**reserve power mode** (≤50 % SOC: slow cores only, no vibration, camera parked), time sync + RTC
+survival, service supervision, persistent logging. The debug screen is UI: it is versioned on the
+**r1walkie** 0.x line (current: 0.3) and hosted in this image until the appliance takes over the
+UI. In flight for v4.14: the bounded `netmgr` WiFi-recovery ladder (replacing the freeze-prone
+watchdog), the honest tailnet indicator, the verified shutdown gesture, `wifi-addnet` + `netmgr`
+baked in, and pstore mounting (ramoops is reserved in the kernel cmdline but never mounted).
 
 ## Companion repo
 

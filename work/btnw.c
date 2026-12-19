@@ -1,4 +1,4 @@
-/* btnw.c — Rabbit R1 resident button watcher (v4.12).
+/* btnw.c — Rabbit R1 resident button watcher (v4.13).
  *
  * Holds the evdev fds open forever, so the kernel buffers every input event
  * and no press is ever dropped (the old one-shot design lost presses that
@@ -12,6 +12,16 @@
  * the poller's screen power policy (dim/blank on idle) reads it as the
  * last-user-activity timestamp. Buttons/wheel keep their own counting below;
  * touch only counts as activity. A restart re-stamps activity (screen wakes).
+ *
+ * v4.13: vibration is suppressed while /tmp/reserve exists (reserve power mode —
+ * the poller raises it below the battery threshold, where the degraded pack cannot
+ * supply the motor's transient current). Buttons/wheel/touch still count and wake;
+ * only the vibration pulse is gated.
+ *
+ * v4.14 (board b17): shutdown gesture — 5 deduped KEY_POWER presses within a
+ * 3 s window power the device off cleanly (kmsg evidence, sync, RB_POWER_OFF).
+ * The R1 has no other software path to "off"; the PMIC long-press is the
+ * hardware fallback. See do_shutdown().
  *
  * The two duplicate KEY_POWER reporters (mtk-kpd, mtk-pmic-keys) are deduped
  * with a 100 ms window. Wheel = KEY_UP/KEY_DOWN press edges (och1970),
@@ -32,7 +42,13 @@
 #include <dirent.h>
 #include <time.h>
 #include <sys/ioctl.h>
+#include <sys/syscall.h>
 #include <linux/input.h>
+#include <linux/reboot.h>
+
+#ifndef RB_POWER_OFF
+#define RB_POWER_OFF LINUX_REBOOT_CMD_POWER_OFF
+#endif
 
 #define STATE_PATH   "/tmp/btn.state"
 #define ACT_PATH     "/tmp/input.act"
@@ -42,6 +58,9 @@
 #define PRESS_DEDUP_MS 100
 #define VIB_LEVEL 200
 #define VIB_MS    120
+#define RESERVE_FLAG "/tmp/reserve"
+#define SHUTDOWN_CLICKS    5
+#define SHUTDOWN_WINDOW_MS 3000L
 
 #define KEYBITS ((int)(sizeof(unsigned long) * 8))
 static int key_down(const unsigned long *bits, int key) {
@@ -85,6 +104,36 @@ static void vibrate(int level, int ms) {
     vib_write(VIB_BRIGHT, b);
     vib_write(VIB_DURATION, d);
     vib_write(VIB_ACTIVATE, "1");
+}
+
+/* reserve power mode (v4.13): the poller creates /tmp/reserve below the battery
+ * threshold; while it exists the vibration motor stays off (one of the transient
+ * loads the degraded pack cannot supply). Presses still count and wake. */
+static int in_reserve(void) {
+    return access(RESERVE_FLAG, F_OK) == 0;
+}
+
+/* b17 shutdown gesture: deliberate 5-clicks-in-3-seconds -> clean power off.
+ * Feedback + evidence first (the vibration is reserve-gated like every other
+ * pulse), then sync() and RB_POWER_OFF via raw syscall (libc-independent).
+ * If the kernel refuses POWER_OFF we try poweroff -f and then give up —
+ * never reboot, never loop; the poller keeps btnw alive regardless. */
+static void do_shutdown(void) {
+    if (!in_reserve()) vibrate(255, 300);
+    usleep(250 * 1000);                       /* let the pulse get going */
+    FILE *km = fopen("/dev/kmsg", "w");
+    if (km) {
+        fputs("btnw: shutdown gesture (5 clicks / 3 s) - powering off\n", km);
+        fclose(km);
+    }
+    sync();
+    long rc = syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
+                      RB_POWER_OFF, NULL);
+    if (rc != 0) {
+        FILE *k2 = fopen("/dev/kmsg", "w");
+        if (k2) { fprintf(k2, "btnw: RB_POWER_OFF refused rc=%ld - poweroff -f\n", rc); fclose(k2); }
+        system("poweroff -f >/dev/null 2>&1");
+    }
 }
 
 static long now_ms(void) {
@@ -146,6 +195,8 @@ int main(void) {
     note_activity();                    /* startup = activity (screen stays awake) */
 
     long last_press = -1000;
+    long press_hist[SHUTDOWN_CLICKS];         /* shutdown gesture ring (b17) */
+    long press_n = 0;
     unsigned long keys[64];
     for (;;) {
         int pr = poll(pfd, nf, -1);
@@ -167,7 +218,15 @@ int main(void) {
                         if (t - last_press > PRESS_DEDUP_MS) {
                             last_press = t;
                             count++;
-                            vibrate(VIB_LEVEL, VIB_MS);
+                            if (!in_reserve()) vibrate(VIB_LEVEL, VIB_MS);
+                            /* b17 shutdown gesture: 5 presses within 3 s */
+                            press_hist[press_n % SHUTDOWN_CLICKS] = t;
+                            press_n++;
+                            if (press_n >= SHUTDOWN_CLICKS &&
+                                t - press_hist[(press_n - SHUTDOWN_CLICKS) % SHUTDOWN_CLICKS]
+                                    <= SHUTDOWN_WINDOW_MS) {
+                                do_shutdown();
+                            }
                         }
                     } else if (ev.code == KEY_UP)   wheel++;
                     else if (ev.code == KEY_DOWN)   wheel--;

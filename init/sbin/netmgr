@@ -1,0 +1,176 @@
+#!/bin/sh
+# netmgr — bounded WiFi recovery state machine (v4.14).
+#
+# Replaces the init.sh 6f3 watchdog, which froze twice on 2026-12-18:
+# it killed wpa_supplicant with NO interface reset (wedging the radio into
+# INTERFACE_DISABLED) and ran an unbounded synchronous udhcpc that blocked
+# the whole loop for hours.
+#
+# Design rules (research/r1base-dev-test-plan.md section 3):
+#   - every external call is timeout-bounded; nothing here can hang
+#   - never reboots (user decision 2026-12-18); escalation ends at slow retry
+#   - every transition is logged to /data/log/wifi.log + kmsg (rule 7:
+#     dedicated file, not relying on the kmsg capture)
+#   - config hot-reloads from /data/r1distro/net.conf every cycle; numeric
+#     values only (rule 8: /data is not NVRAM — the pid/state files here are
+#     ephemeral /tmp ones, so no sync needed for those)
+#
+# Ladder (AGE = seconds since the link was first observed lost):
+#   L1  AGE>=lost_grace    supplicant dead? -> link up + fresh start
+#   L2  AGE>=stuck_after   full reset: terminate, bounded wait, link down/up
+#   L3  AGE>=wedged_after  radio power-cycle (/dev/wmtWifi 0->1), then L2
+#   EXH AGE>=exhausted     log loudly, one L2-equivalent reset every
+#                          slow_retry seconds. Policy: NEVER reboot.
+# COMPLETED but no IPv4  -> bounded udhcpc every cycle until leased.
+# SSID changed while COMPLETED -> flush + re-lease (fixes the stale-IP /
+#   tailnet-dark failure seen when roaming between networks).
+#
+# State file for the screen/monitor: /tmp/netmgr.state
+#   "healthy" | "L<n> <age>s" | "exhausted <age>s" | "dhcp <n>s"
+#
+# Usage: netmgr            (init.sh runs it backgrounded; one instance only)
+
+R1D=/data/r1distro
+CONF=$R1D/wifi.conf
+NETCONF=$R1D/net.conf
+CTL=/var/run/wpa_supplicant
+WL=/data/log/wifi.log
+STATEF=/tmp/netmgr.state
+PIDF=/tmp/netmgr.pid
+IFACE=wlan0
+WPA=/sbin/wpa_supplicant
+WPACLI=/sbin/wpa_cli
+UDHCPC=/sbin/udhcpc
+HELPER=/sbin/udhcpc_helper
+
+# single-instance guard
+if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF" 2>/dev/null)" 2>/dev/null; then
+    echo "netmgr: already running (pid $(cat "$PIDF"))" >&2
+    exit 0
+fi
+echo $$ > "$PIDF"
+
+conf() {  # conf <key> <default> — numeric value from net.conf, else default
+    v=$(sed -n "s/^$1=//p" "$NETCONF" 2>/dev/null | head -1)
+    case "$v" in ''|*[!0-9]*) echo "$2" ;; *) echo "$v" ;; esac
+}
+
+log() {
+    echo "$(date '+%m-%d %H:%M:%S') [netmgr] $*" >> "$WL" 2>/dev/null
+    echo "[init] netmgr: $*" > /dev/kmsg 2>/dev/null
+}
+
+wpa_status()  { timeout 5 "$WPACLI" -p "$CTL" status 2>/dev/null; }
+has_ip()      { timeout 5 ip -4 -o addr show "$IFACE" 2>/dev/null | grep -q ' inet '; }
+sup_alive()   { timeout 5 "$WPACLI" -p "$CTL" ping >/dev/null 2>&1; }
+lease_ip()    { timeout 5 ip -4 -o addr show "$IFACE" 2>/dev/null | sed -n 's#.*inet \([0-9.]*\).*#\1#p' | head -1; }
+
+start_sup() {
+    timeout 5 ip link set "$IFACE" up 2>/dev/null
+    sleep 1
+    timeout 10 "$WPA" -B -Dnl80211 -i"$IFACE" -c"$CONF" >>"$WL" 2>&1
+}
+
+full_reset() {
+    timeout 5 "$WPACLI" -p "$CTL" terminate >/dev/null 2>&1
+    i=0
+    while pidof wpa_supplicant >/dev/null 2>&1 && [ $i -lt 5 ]; do
+        sleep 1; i=$((i+1))
+    done
+    if pidof wpa_supplicant >/dev/null 2>&1; then
+        kill -9 $(pidof wpa_supplicant) 2>/dev/null
+        sleep 1
+    fi
+    timeout 5 ip link set "$IFACE" down 2>/dev/null
+    sleep 1
+    start_sup
+}
+
+radio_cycle() {
+    echo 0 > /dev/wmtWifi 2>/dev/null
+    sleep 3
+    echo 1 > /dev/wmtWifi 2>/dev/null
+    i=0
+    while [ ! -d "/sys/class/net/$IFACE" ] && [ $i -lt 15 ]; do
+        sleep 1; i=$((i+1))
+    done
+    [ -d "/sys/class/net/$IFACE" ] || log "L3: WARNING $IFACE never returned after radio cycle"
+}
+
+down_since=0
+level=0
+last_slow=0
+last_ssid=""
+
+log "netmgr started (pid $$, defaults reloaded from net.conf each cycle)"
+
+while true; do
+    CI=$(conf check_interval 30);  LG=$(conf lost_grace 30)
+    SA=$(conf stuck_after 120);    WA=$(conf wedged_after 300)
+    EX=$(conf exhausted 600);      SR=$(conf slow_retry 300)
+    DT=$(conf dhcp_timeout 25)
+
+    NOW=$(date +%s)
+    OUT=$(wpa_status)
+    ST=$(echo "$OUT" | sed -n 's/^wpa_state=//p' | head -1)
+    SS=$(echo "$OUT" | sed -n 's/^ssid=//p' | head -1)
+
+    if [ "$ST" = "COMPLETED" ]; then
+        # --- SSID changed (roamed)? force a clean re-lease on the new subnet
+        if [ -n "$SS" ] && [ -n "$last_ssid" ] && [ "$SS" != "$last_ssid" ]; then
+            log "SSID changed '$last_ssid' -> '$SS' — flushing + re-leasing"
+            timeout 5 ip addr flush dev "$IFACE" 2>/dev/null
+        fi
+        [ -n "$SS" ] && last_ssid="$SS"
+
+        if has_ip; then
+            if [ $down_since -ne 0 ]; then
+                log "RESTORED after $((NOW-down_since))s (peak level L$level, ssid=$SS ip=$(lease_ip))"
+                down_since=0; level=0
+            fi
+            echo healthy > "$STATEF" 2>/dev/null
+        else
+            timeout "$DT" "$UDHCPC" -i "$IFACE" -s "$HELPER" -q -n -t 3 >/dev/null 2>&1
+            if has_ip; then
+                log "DHCP lease acquired on '$SS': $(lease_ip)"
+                [ $down_since -ne 0 ] && { log "RESTORED after $((NOW-down_since))s (peak level L$level)"; down_since=0; level=0; }
+            fi
+            echo "dhcp $((NOW-down_since))s" > "$STATEF" 2>/dev/null
+        fi
+    else
+        if [ $down_since -eq 0 ]; then
+            down_since=$NOW; level=0
+            log "LINK LOST (state=${ST:-none}) — recovery ladder armed"
+        fi
+        AGE=$((NOW-down_since))
+
+        if [ $AGE -ge $EX ]; then
+            if [ $((NOW-last_slow)) -ge $SR ] || [ $last_slow -eq 0 ]; then
+                last_slow=$NOW
+                log "EXHAUSTED (down ${AGE}s, state=${ST:-none}) — slow-retry reset; policy: no reboot, keep trying"
+                full_reset
+            fi
+            echo "exhausted ${AGE}s" > "$STATEF" 2>/dev/null
+        elif [ $AGE -ge $WA ] && [ $level -lt 3 ]; then
+            level=3
+            log "L3 radio power-cycle (down ${AGE}s, state=${ST:-none})"
+            radio_cycle
+            full_reset
+        elif [ $AGE -ge $SA ] && [ $level -lt 2 ]; then
+            level=2
+            log "L2 full interface reset (down ${AGE}s, state=${ST:-none})"
+            full_reset
+        elif [ $AGE -ge $LG ] && [ $level -lt 1 ]; then
+            level=1
+            if sup_alive; then
+                log "L1 check (down ${AGE}s): supplicant alive, state=${ST:-none} — letting it retry; escalating at ${SA}s"
+            else
+                log "L1 supplicant dead (down ${AGE}s) — restarting"
+                start_sup
+            fi
+        fi
+        [ $level -eq 0 ] && echo "lost ${AGE}s" > "$STATEF" 2>/dev/null
+    fi
+
+    sleep "$CI"
+done

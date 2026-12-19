@@ -1,0 +1,69 @@
+#!/bin/sh
+# wifi-addnet — add or replace ONE WiFi network without touching the others.
+#   usage: wifi-addnet ["SSID"]     (SSID is prompted for when omitted)
+# The passphrase is typed with hidden input; only its derived PSK hash is
+# stored. The running supplicant reloads the config live (no restart), so an
+# SSH session over tailnet survives. Contrast with wifi-join, which rewrites
+# the whole config file for a single network.
+R1D=/data/r1distro
+CONF=$R1D/wifi.conf
+WPACTL=/var/run/wpa_supplicant
+
+SSID="$1"
+[ -n "$SSID" ] || { printf "SSID: "; read SSID; }
+[ -n "$SSID" ] || { echo "wifi-addnet: no SSID given" >&2; exit 1; }
+
+printf "PSK (blank for an open network): "
+stty -echo 2>/dev/null
+read PSK
+stty echo 2>/dev/null
+echo
+
+if [ -n "$PSK" ]; then
+    BLOCK=$(/sbin/wpa_passphrase "$SSID" "$PSK" 2>/dev/null | grep -v '#psk=')
+else
+    BLOCK=$(printf 'network={\n\tssid="%s"\n\tkey_mgmt=NONE\n}\n' "$SSID")
+fi
+unset PSK
+[ -n "$BLOCK" ] || { echo "wifi-addnet: could not build the network block" >&2; exit 1; }
+
+[ -f "$CONF" ] || printf 'ctrl_interface=%s\nupdate_config=1\n' "$WPACTL" > "$CONF"
+BAK="$CONF.bak.$(date +%Y%m%dT%H%M%S)"
+cp "$CONF" "$BAK"
+
+# Replace the block whose ssid matches (or append one). Every other line of
+# the file — globals and other networks — is preserved verbatim.
+TARGET="$SSID" BLOCK="$BLOCK" awk '
+    BEGIN { inblk = 0; buf = ""; replaced = 0
+            BLOCK = ENVIRON["BLOCK"]; TARGET = ENVIRON["TARGET"] }
+    inblk == 0 && /^network=/ { inblk = 1; buf = $0 "\n"; next }
+    inblk == 1 {
+        buf = buf $0 "\n"
+        if ($0 ~ /^\}/) {
+            inblk = 0
+            ssid = ""
+            if (match(buf, /ssid="[^"]*"/))
+                ssid = substr(buf, RSTART + 6, RLENGTH - 7)
+            if (ssid == TARGET) { printf "%s\n", BLOCK; replaced = 1 }
+            else                { printf "%s", buf }
+        }
+        next
+    }
+    { print }
+    END { if (replaced == 0) printf "\n%s\n", BLOCK }
+' "$CONF" > "$CONF.new" && mv "$CONF.new" "$CONF"
+sync   # f2fs: hard power-cuts lose unflushed /data writes (observed 2026-12-18)
+
+echo "wifi-addnet: '$SSID' saved — backup at $BAK"
+echo "networks in $CONF:"
+grep -n 'ssid=' "$CONF" | sed 's/^/  /'
+echo "psk fingerprints (a fixed network's hash must differ per SSID):"
+awk '/ssid=/{s=$0} /^psk=|^\tpsk=/{p=$0; sub(/^[^=]*=/,"",p); print "  " s " -> " substr(p,1,8) "..."}' "$CONF" | sed 's/^  /\t/'
+
+if /sbin/wpa_cli -p "$WPACTL" ping >/dev/null 2>&1; then
+    /sbin/wpa_cli -p "$WPACTL" reconfigure >/dev/null 2>&1
+    echo "supplicant reloaded live (no restart) — active networks:"
+    /sbin/wpa_cli -p "$WPACTL" list_networks | sed 's/^/  /'
+else
+    echo "supplicant not running — the config applies on next boot"
+fi
