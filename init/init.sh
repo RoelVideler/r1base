@@ -20,7 +20,7 @@ export HOME=/root
 klog() { echo "[init] $*" > /dev/kmsg 2>/dev/null; }
 
 # distro version marker — queryable over SSH: cat /etc/r1distro-version
-echo "R1Base v4.13" > /etc/r1distro-version 2>/dev/null
+echo "R1Base v4.14" > /etc/r1distro-version 2>/dev/null
 
 # ---- 1. minimal pseudo-filesystems -------------------------------------------------
 mount -t proc   proc   /proc          2>/dev/null
@@ -306,13 +306,17 @@ else
     splash_slot 1 "ssh: NO host key"
 fi
 
-# 6f. auto-connect WiFi when wifi-join has saved a config
+# 6f. auto-connect WiFi when wifi-join has saved a config (v4.14: bring the
+# interface up FIRST — v4.13 skipped it and could start the supplicant against
+# a dead radio; 60 s bounded window; netmgr owns recovery from here on)
 if [ -f "$R1D/wifi.conf" ]; then
     klog "wifi: auto-connecting from saved config"
     mkdir -p /var/run/wpa_supplicant
+    /sbin/ip link set wlan0 up 2>/dev/null
+    sleep 1
     /sbin/wpa_supplicant -B -Dnl80211 -iwlan0 -c"$R1D/wifi.conf" 2>/dev/null
     i=0
-    while [ $i -lt 20 ]; do
+    while [ $i -lt 60 ]; do
         /sbin/wpa_cli -p /var/run/wpa_supplicant status 2>/dev/null | grep -q 'wpa_state=COMPLETED' && break
         sleep 1; i=$((i + 1))
     done
@@ -322,7 +326,7 @@ if [ -f "$R1D/wifi.conf" ]; then
         klog "wifi: auto-connected, IPv4 $WIP"
         splash_slot 2 "wifi: connected"
     else
-        klog "wifi: auto-connect failed — run wifi-join on the console"
+        klog "wifi: auto-connect did not complete within 60 s — netmgr will keep retrying"
         splash_slot 2 "wifi: NO link"
     fi
 else
@@ -349,17 +353,37 @@ else
     klog "time: no IPv4 yet — skipping NTP (clock stays RTC-seeded)"
 fi
 
-# 6f3. WiFi watchdog (v4.4): with a saved config present, re-check association every 60 s
-# and heal the link (supplicant restart + DHCP) instead of waiting for a reboot.
+# 6f3. WiFi recovery (v4.14): netmgr — the bounded recovery state machine that
+# replaces the v4.4 watchdog, which froze twice on 2026-12-18 (unbounded udhcpc
+# inside a subshell; supplicant restart with no interface reset wedged the radio
+# into INTERFACE_DISABLED). netmgr: every call timeout-bounded, ladder L1-L3 +
+# slow retry, NEVER reboots (user decision), hot-reloads /data/r1distro/net.conf,
+# logs to /data/log/wifi.log + kmsg, state in /tmp/netmgr.state.
 if [ -f "$R1D/wifi.conf" ]; then
-    ( while true; do sleep 60
-          /sbin/wpa_cli -p /var/run/wpa_supplicant status 2>/dev/null | grep -q 'wpa_state=COMPLETED' && continue
-          klog "wifi: association lost — restarting supplicant + DHCP"
-          kill $(pidof wpa_supplicant) 2>/dev/null
-          /sbin/wpa_supplicant -B -Dnl80211 -iwlan0 -c"$R1D/wifi.conf" >>"$WL" 2>&1
-          sleep 8
-          /sbin/udhcpc -i wlan0 -s /sbin/udhcpc_helper -q -n -t 5 >/dev/null 2>&1
-      done ) &
+    if [ -x /sbin/netmgr ]; then
+        /bin/sh /sbin/netmgr >/dev/null 2>&1 &   # explicit interpreter: shebang exec is unreliable from userspace on this kernel (ENOEXEC on scripts; verified 2026-12-19)
+        klog "netmgr: recovery state machine started"
+    else
+        klog "WARNING: /sbin/netmgr missing — hardened v4.4-style watchdog fallback"
+        ( while true; do sleep 60
+              /sbin/wpa_cli -p /var/run/wpa_supplicant status 2>/dev/null | grep -q 'wpa_state=COMPLETED' && continue
+              klog "wifi: association lost — full reset (interface down/up, fresh supplicant, bounded DHCP)"
+              /sbin/ip link set wlan0 down 2>/dev/null; sleep 1
+              /sbin/ip link set wlan0 up 2>/dev/null
+              kill $(pidof wpa_supplicant) 2>/dev/null; sleep 1
+              timeout 10 /sbin/wpa_supplicant -B -Dnl80211 -iwlan0 -c"$R1D/wifi.conf" >>"$WL" 2>&1
+              sleep 8
+              timeout 25 /sbin/udhcpc -i wlan0 -s /sbin/udhcpc_helper -q -n -t 5 >/dev/null 2>&1
+          done ) &
+    fi
+fi
+
+# 6f4. charge ceiling (v4.14, r1walkie 0.4): keep a docked cell off the 4.40 V
+# CV soak — park at charge_ceiling% (power.conf) while hosted on a computer.
+# See /sbin/chglim for the mechanism and the kernel switch it drives.
+if [ -x /sbin/chglim ]; then
+    /bin/sh /sbin/chglim >/dev/null 2>&1 &   # explicit interpreter (see netmgr note above)
+    klog "chglim: charge ceiling daemon started"
 fi
 
 # 6g. tailscaled autostart — SUPERVISED (v4.3->v4.4): the node key persists in --state on
@@ -461,6 +485,21 @@ if [ "$SPLASH" = 1 ]; then
       if [ $((n % 25)) -eq 1 ]; then
           pidof btnw >/dev/null 2>&1 || { /sbin/btnw >/dev/null 2>&1 & klog "btnw: restarted"; }
       fi
+      # netmgr/chglim liveness (v4.14): both run as /bin/sh scripts, so pidof
+      # cannot see them (comm=sh) — probe via their pidfiles. A stale pidfile
+      # self-heals: the fresh instance takes over (its guard checks /proc).
+      if [ $((n % 50)) -eq 2 ]; then
+          for df in /tmp/netmgr.pid /tmp/chglim.pid; do
+              [ -r "$df" ] || continue
+              p=$(cat "$df" 2>/dev/null)
+              case "$p" in ''|*[!0-9]*) continue ;; esac
+              kill -0 "$p" 2>/dev/null && continue
+              case "$df" in
+                  *netmgr*) /bin/sh /sbin/netmgr >/dev/null 2>&1 & klog "netmgr: restarted by poller" ;;
+                  *chglim*) /bin/sh /sbin/chglim >/dev/null 2>&1 & klog "chglim: restarted by poller" ;;
+              esac
+          done
+      fi
       # ---- telemetry + render (paused while blanked) ----
       if [ "$want" != 0 ]; then
           if [ $((n % 5)) -eq 1 ]; then
@@ -480,8 +519,9 @@ if [ "$SPLASH" = 1 ]; then
           [ "$stor" = ok ] && sl0="storage: /data ok" || sl0="storage: /data MISSING"
           [ "$sshst" = up ] && sl1="ssh: up on :22" || sl1="ssh: DOWN"
           case "$tsst" in
-              up) sl3="tailnet: up" ;;
-              *)  if [ "$n" -le 10 ]; then sl3="tailnet: starting"; else sl3="tailnet: down"; fi ;;
+              up)   sl3="tailnet: up" ;;
+              nuri) sl3="tailnet: no route" ;;   # v4.14: tailscale0 has an address but the underlay is gone
+              *)    if [ "$n" -le 10 ]; then sl3="tailnet: starting"; else sl3="tailnet: down"; fi ;;
           esac
           sl4="bat: $bat $batv $batma $batst $batc"
           sl5="mem: ${mem}G/${memt}G"
@@ -499,6 +539,26 @@ if [ "$SPLASH" = 1 ]; then
       fi
       sleep 0.15
   done ) &
+fi
+
+# ---- 6h. pstore preservation (v4.14): ramoops params have been on the kernel
+# cmdline since stock, but nothing ever mounted pstore — panic/brown-out
+# post-mortems were impossible (verified 2026-12-18: console-ramoops-0 sat
+# unread in RAM). Mount it, copy any records to /data/log/pstore stamped with
+# this boot's uptime, and leave the originals for the kernel to reuse.
+# Non-fatal on kernels without CONFIG_PSTORE.
+mkdir -p /sys/fs/pstore /data/log/pstore
+if mount -t pstore pstore /sys/fs/pstore 2>/dev/null; then
+    pstore_n=0
+    for rec in /sys/fs/pstore/*; do
+        [ -e "$rec" ] || continue
+        up_tag=$(cut -d. -f1 /proc/uptime 2>/dev/null)
+        cp "$rec" "/data/log/pstore/$(basename "$rec").boot${up_tag}" 2>/dev/null && pstore_n=$((pstore_n + 1))
+    done
+    sync 2>/dev/null
+    klog "pstore: mounted, ${pstore_n} record(s) preserved to /data/log/pstore"
+else
+    klog "pstore: mount failed (kernel without CONFIG_PSTORE?)"
 fi
 
 klog "networking stage complete"

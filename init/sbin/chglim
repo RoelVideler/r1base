@@ -1,0 +1,132 @@
+#!/bin/sh
+# chglim — charge ceiling for battery longevity (v4.14, r1walkie 0.4).
+#
+# Why: the MT6370 charges at constant current up to a 4.40 V CV (4.39 V with
+# the chip's IR compensation) and never terminates by itself (enable_te was
+# removed from the tree on purpose). A cell parked at 100 % on a cable soaks
+# at that voltage for hours — the fastest calendar/SEI wear-out mode there is.
+# The CV setpoint itself is not software-adjustable on this kernel (the
+# charger sysfs voltage_max is vestigial; only temperature-gated JEITA moves
+# it), so the fix is to never get there while docked.
+#
+# What (r1metal's field-proven policy, docs/firmware/battery.md): on computer
+# power (UDC configured), stop charging at a ceiling and hold; resume a few %
+# below it. Wall chargers (UDC not configured) charge to 100 %. A held cell
+# gives 1-10 mA, so the level creeps down on the cable until the resume point.
+#
+# Kernel switch (r1metal kernel patch; verified live on this device
+# 2026-12-19 — "0 1" -> status "Not charging", "0 0" -> "Charging"):
+#   echo "0 1" > /proc/mtk_battery_cmd/current_cmd   # stop charging
+#   echo "0 0" > /proc/mtk_battery_cmd/current_cmd   # resume
+# The setting persists across unplug/replug and the driver re-arms it after
+# PD glitches; a kernel restart resets it to charging.
+#
+# Config (hot-reloaded from /data/r1distro/power.conf every cycle):
+#   charge_ceiling=80   stop here (%) when hosted on a computer/hub
+#   charge_resume=5     resume at ceiling-minus-this (%)
+#   charge_override=0   1 = ignore the ceiling (field prep: charge to 100)
+#   charge_enabled=1    0 = stand down; a held charge is released once
+#
+# Transitions go to /data/log/chglim.log + kmsg, and sync (ground rule 8:
+# /data is not NVRAM). Transitions are rare; the sync cost is negligible.
+# A hold outlives this script: release with echo "0 0" > the path above, or
+# set charge_enabled=0 while it runs (it releases once), or reboot.
+
+R1D=/data/r1distro
+CONF=$R1D/power.conf
+CMD=/proc/mtk_battery_cmd/current_cmd
+BAT=/sys/class/power_supply/battery
+ONLINE=/sys/class/power_supply/mtk-master-charger/online
+UDCG=/sys/class/udc
+LOG=/data/log/chglim.log
+PIDF=/tmp/chglim.pid
+INTERVAL=30
+
+# single instance
+if [ -r "$PIDF" ]; then
+    oldpid=$(cat "$PIDF" 2>/dev/null)
+    case "$oldpid" in
+        ''|*[!0-9]*) rm -f "$PIDF" ;;
+        *) if [ -d "/proc/$oldpid" ] && tr '\0' ' ' < "/proc/$oldpid/cmdline" 2>/dev/null | grep -q chglim; then
+               exit 0
+           fi
+           rm -f "$PIDF" ;;
+    esac
+fi
+echo $$ > "$PIDF" 2>/dev/null
+
+mkdir -p /data/log
+if [ ! -e "$CMD" ]; then
+    echo "$(date '+%F %T') no $CMD — kernel lacks the charge switch; standing down" >> "$LOG" 2>/dev/null
+    exit 0
+fi
+
+cfg() {  # cfg <key> <default>
+    v=$(sed -n "s/^$1=//p" "$CONF" 2>/dev/null | head -1)
+    v=${v%%[!0-9]*}
+    echo "${v:-$2}"
+}
+kmsg() { echo "chglim: $1" > /dev/kmsg 2>/dev/null; }
+logline() {
+    echo "$(date '+%F %T') $1" >> "$LOG" 2>/dev/null
+    sync 2>/dev/null
+}
+hosted() {  # hosted — is a host computer configured on the UDC?
+    for s in "$UDCG"/*/state; do
+        [ "$(cat "$s" 2>/dev/null)" = configured ] && return 0
+    done
+    return 1
+}
+
+while true; do
+    en=$(cfg charge_enabled 1)
+    online=$(cat "$ONLINE" 2>/dev/null)
+    cur=$(head -c 3 "$CMD" 2>/dev/null)
+
+    if [ "$en" != 1 ]; then
+        # stand down — release a hold once, then idle
+        if [ "$cur" = "0 1" ]; then
+            echo "0 0" > "$CMD" 2>/dev/null && { logline "STOOD DOWN (charge_enabled=0) — hold released"; kmsg "charge hold released (chglim disabled)"; }
+        fi
+        sleep "$INTERVAL"
+        continue
+    fi
+    if [ "$online" != 1 ]; then
+        sleep "$INTERVAL"   # no VBUS: the setting persists, nothing to decide
+        continue
+    fi
+
+    ceil=$(cfg charge_ceiling 80)
+    res=$(cfg charge_resume 5)
+    ovr=$(cfg charge_override 0)
+    cap=$(cat "$BAT/capacity" 2>/dev/null)
+    case "$cap" in ''|*[!0-9]*) cap=100 ;; esac
+
+    # goal: wall charger or override -> 100; hosted on a computer -> ceiling
+    if [ "$ovr" = 1 ] || ! hosted; then goal=100; else goal=$ceil; fi
+
+    fed=1
+    [ "$cur" = "0 1" ] && fed=0
+    want=$fed
+    if [ "$fed" = 1 ] && [ "$cap" -ge "$goal" ]; then
+        want=0
+    elif [ "$fed" = 0 ]; then
+        # held: resume at the ceiling on a wall/override, else RESUME-% below goal
+        if [ "$goal" -ge 100 ] || [ $((cap + res)) -le "$goal" ]; then want=1; fi
+    fi
+
+    if [ "$want" != "$fed" ]; then
+        if [ "$want" = 0 ]; then
+            if echo "0 1" > "$CMD" 2>/dev/null; then
+                logline "HELD at ${cap}% (goal ${goal}%, ceiling ${ceil}, resume ${res}, override ${ovr})"
+                kmsg "charge held at ${cap}% (goal ${goal}%)"
+            fi
+        else
+            if echo "0 0" > "$CMD" 2>/dev/null; then
+                logline "RESUMED at ${cap}% (goal ${goal}%)"
+                kmsg "charge resumed at ${cap}%"
+            fi
+        fi
+    fi
+    sleep "$INTERVAL"
+done

@@ -8,7 +8,8 @@ The device boots a small busybox-initramfs distro on top of **r1metal's proven 4
 the box you get:
 
 - **USB console** — CDC-ACM serial gadget (1d6b:0104) + respawned shell; the kernel cmdline carries
-  stock ramoops parameters but pstore is not yet mounted in the initramfs (panic capture lands with v4.14)
+  stock ramoops parameters, and since v4.14 pstore is mounted at boot with panic/console records
+  preserved to `/data/log/pstore` every boot (on-device verified: console-ramoops captured)
 - **WiFi auto-join** at boot (wpa_supplicant + a static udhcpc helper; config lives on `/data`)
 - **SSH** (dropbear, host key persisted on `/data`, PTY/devpts support)
 - **Tailscale** (tailscaled autostart with persistent state — the stable remote address; the
@@ -18,8 +19,10 @@ the box you get:
   tailscaled starts; every step non-fatal (on-device verified 2026-12-14, incl. RTC survival
   across reboots)
 - **Service supervision** — dropbear (`-F -E`) and tailscaled run under restart wrappers; a bounded
-  WiFi-recovery state machine (`netmgr`, v4.14) re-associates + re-DHCPs on link loss — replacing
-  the v4.4–v4.13 watchdog, which froze twice in one day on an unbounded synchronous DHCP call
+  WiFi-recovery state machine (`netmgr`, v4.14 — fault-injection verified: healed a killed
+  supplicant in 35 s and an interface-down wedge in ~45 s, no reboots) re-associates + re-DHCPs on
+  link loss — replacing the v4.4–v4.13 watchdog, which froze twice in one day on an unbounded
+  synchronous DHCP call
 - **Persistent logging** — kernel-log tail (via `cat /dev/kmsg`; the busybox `read` builtin
   fails on it) + service stderr into `/data/log`, 256 KB cap with rotation
 - **Wireless A/B self-flash** (`tools/ab_flash.py`) — write the *inactive* boot slot over the
@@ -116,16 +119,19 @@ swallowed, WiFi MAC randomization, active-slot write protection, **pre-marked sl
 automatic rollback**, `/data` f2fs loses unflushed writes across hard power-cuts — `sync` after
 writes) are documented in FINDINGS.
 
-The live image is **R1Base v4.13** (= r1walkie 0.3): 5 Hz debug screen (12 telemetry lines incl.
+The live image is **R1Base v4.14** (= r1walkie 0.4): 5 Hz debug screen (12 telemetry lines incl.
 battery V/mA/°C, memory, CPU, mic, accelerometer, gyroscope, button count + instant vibration;
 WiFi SSID; uptime/charger; on-device screenshots), screen power policy (dim 3 min / blank 10 min
 idle, wake on any input, thresholds live in /data/r1distro/power.conf), CPU floors at OPP minima,
 **reserve power mode** (≤50 % SOC: slow cores only, no vibration, camera parked), time sync + RTC
 survival, service supervision, persistent logging. The debug screen is UI: it is versioned on the
-**r1walkie** 0.x line (current: 0.3) and hosted in this image until the appliance takes over the
-UI. In flight for v4.14: the bounded `netmgr` WiFi-recovery ladder (replacing the freeze-prone
-watchdog), the honest tailnet indicator, the verified shutdown gesture, `wifi-addnet` + `netmgr`
-baked in, and pstore mounting (ramoops is reserved in the kernel cmdline but never mounted).
+**r1walkie** 0.x line (current: 0.4) and hosted in this image until the appliance takes over the
+UI. Landed in v4.14 (2026-12-19): the bounded `netmgr` WiFi-recovery ladder (fault-injection
+verified, replacing the freeze-prone watchdog), the honest tailnet indicator (`up` only with a
+tailscale0 address *and* an underlay default route), the verified shutdown gesture, `wifi-addnet`
++ `netmgr` + `chglim` baked in, pstore mounting with per-boot record preservation, and the
+`chglim` charge ceiling — a docked cell held at 80 % (configurable, with an override) instead of
+soaking at the charger's fixed 4.40 V CV near 100 %.
 
 ## Companion repo
 

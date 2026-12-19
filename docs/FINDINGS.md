@@ -1,6 +1,6 @@
 # Rabbit R1 — Project Findings & State
 
-_Updated 2026-12-18 (session 22: **f2fs rollback discovery + sync rule; iOS hotspot findings & F5 end-to-end join verification; shutdown gesture implemented + user-verified (true power-off); netmgr v1 (bounded WiFi recovery ladder) deployed; scan-saturation measurements; country=NL applied. Device: R1Base v4.13 (slot b) = r1walkie 0.3.**)_
+_Updated 2026-12-19 (session 23: **v4.14 built/flashed/F1-F2 verified; chglim charge ceiling live; pstore preserved; nohup/timeout exec quirk root-caused; xray final tally; dwell armed. Device: R1Base v4.14 (slot a) = r1walkie 0.4.**)_
 
 **Project goal (user-stated, 2026-12-13):** the R1 becomes a **walkie-talkie terminal for Hermes Agent** —
 voice I/O (mic / speaker / button / LED / screen) on the device; the brain (STT/TTS/LLM) stays on the Mac
@@ -12,7 +12,7 @@ _Device: Rabbit R1, serial `YOUR_R1_SERIAL`, MT6765 (8× Cortex-A53, ~4 GB RAM).
 
 ## TL;DR
 
-**Our distro (now v4.13) is networked, on the tailnet, and wirelessly re-flashable — the R1 needs no USB
+**Our distro (now v4.14) is networked, on the tailnet, and wirelessly re-flashable — the R1 needs no USB
 cable for day-to-day work *or* firmware updates.** It boots, auto-joins WiFi from `/data/r1distro/wifi.conf`,
 takes a DHCP lease via the static `udhcpc_helper`, serves **dropbear on `0.0.0.0:22`** (interactive PTY
 shells work — devpts baked in), and **tailscaled autostarts + keeps it on the tailnet as `r1` @
@@ -28,7 +28,9 @@ screen live (battery, tailnet up/down, wifi mirror) and adds on-device screensho
 v4.7 turns it into a live **debug screen** (10 telemetry lines incl. mic level and button, via the
 `mon` helper). **Since then: v4.10–v4.13 added the R1Base screen prefix, camera-motor control, the CPU-telemetry fix, the screen power policy (r1walkie 0.2) and reserve mode (0.3); the v4.13 WiFi watchdog froze twice in one day — its bounded replacement (`netmgr`) is deployed live and ships in the upcoming v4.14, alongside the user-verified 5-click shutdown gesture (sessions 19–22).**
 
-## Current verified state (v4.13, 2026-12-18)
+## Current verified state (v4.14, 2026-12-19)
+
+_(v4.14 live from slot a since 2026-12-19 00:49; slot b = v4.12 fallback; battery held at its charge ceiling while docked — see session 23. Rows below describe the v4.13 verification state.)_
 
 | Item | State |
 |---|---|
@@ -48,6 +50,20 @@ v4.7 turns it into a live **debug screen** (10 telemetry lines incl. mic level a
 | Network recovery | **v4.13's init.sh 6f3 watchdog is broken** (kill-without-reset + unbounded udhcpc → froze twice, sessions 21–22). Replacement `netmgr` (bounded ladder L1→L2→L3→exhausted-slow-retry, never reboots, SSID-change re-lease) **deployed live at `/data/r1distro/netmgr`, dormant since the 14:40 power cycle** — bakes into the v4.14 image |
 | Self-flash | **proven via A/B switch** (latest: v4.13 → slot _b_, 2026-12-18, sha `e4612f97…`; the lz4-frame-format bootloop + fastboot recovery = session 20): write inactive → flip `para` priority (CRC-verified; target marked `0x9F`) → `reboot -f`. Tool `tools/ab_flash.py` |
 | Recovery floor | stock `boot_a/dtbo_a/dtbo_b.bin` in `STOCK_BACKUP_DIR/dump/` (hash-verified) + USB fastboot (preloader → `FASTBOOT` bytes); the other slot (v4.12) on-device; **manual WiFi heal recipe via console** (session 21, proven 3×, ~15 s) |
+
+## 2026-12-19 (session 23): v4.14 = r1walkie 0.4 — built, flashed, F1/F2 verified; chglim charge ceiling; pstore alive; the nohup/timeout exec quirk
+
+**v4.14 built + flashed (slot a, sha 729a5d67…0300ea, 17,408,000 B) + booted clean.** Integration: the 6f boot path brings wlan0 up first with a 60 s bounded window; the 6f3 freeze-prone watchdog is replaced by netmgr (bounded ladder, never reboots); the tailnet screen line is honest (mon reports `up` only with a tailscale0 address AND an underlay default route; `nuri`/`down` otherwise); pstore is mounted and records copied to /data/log/pstore every boot (console-ramoops-0.boot8 captured — the forensic gap open since stock is closed); netmgr/chglim launch via explicit /bin/sh. Queued for the next image build: poller liveness probes for netmgr/chglim via their pidfiles (pidof cannot see /bin/sh scripts — comm=sh).
+
+**F1/F2 fault injection — both PASS on the image's own netmgr, no reboots** (full timelines in research/r1base-dev-test-plan.md §Results-log): F1 kill-suppliant healed in 35 s (L1 @20 s); F2 interface-down healed in ~45 s (L2 full reset @61 s, RESTORED @74 s). The v4.4 watchdog froze permanently on exactly these two inputs.
+
+**Battery question (user): "4.4 V at 100 % — can we lower it?"** The 4.40 V CV is the MT6370's fixed profile: the charger sysfs `voltage_max` is vestigial (writes land as a boolean 1; pmu_charger's node is read-only) and only temperature-gated JEITA moves CV — too blunt to abuse safely. The right lever is never reaching the soak: r1metal's field-proven policy (charge to 80 % on computer power, hold, resume at −5) implemented as **chglim** (v4.14; power.conf keys charge_ceiling/charge_resume/charge_override/charge_enabled, hot-reloaded; transitions logged + synced). Kernel switch verified live: `echo "0 1" > /proc/mtk_battery_cmd/current_cmd` stops charging (status → Not charging), `0 0` resumes; persists across replug, resets on kernel restart. Verified: HELD at 99 % pre-flash and again by the image daemon post-boot. Wall chargers (UDC not configured) still charge to 100 %; override for field prep. Trade-off: a few % less usable capacity while docked-held, in exchange for the cell living at ~4.0 V instead of soaking at 4.4 V for hours; brown-out margin unaffected (the pack sags under load spikes, not at the ceiling).
+
+**The nohup/timeout exec quirk (root-caused; explains an old incident):** busybox `nohup` and `timeout` cannot exec shell scripts on this kernel — ENOEXEC ("Exec format error") even for a valid `#!/bin/sh`, mode 755, on ramdisk or /data; bare `&` from ash and `sh script` work; ELF binaries are fine under timeout (so init.sh's `timeout 6 ntpd` etc. were always safe). Rule: launch scripts as `nohup sh script &`. Same root cause as the voltlog.sh "Exec format" workaround of Dec 17.
+
+**xray final tally (ap9 data, 390 cycles 22:35–23:42):** 17 sightings (4.4 %), all ch 6 at −24…−29 dBm with two rotating BSSIDs — confined to one ~6-minute window (22:46:58–22:52:57; ≈46 % in-window detection), then ~50 min of total blindness. Synthesis: when the iPhone beaconss, the R1 sees it in roughly half the scans (R1-side dwell/scan-scheduling misses are real); after ~6 min idle the beacon itself stops (iOS hotspot timeout — "it times out after a while… can't prevent that"). Neither side is simply deaf. F6 dwell test armed via dwell-watch (2 h window from 01:10) — an associated client keeping the hotspot alive is the product-level answer.
+
+**Device state after this session:** slot a = v4.14 (active), slot b = v4.12 (fallback); netmgr healthy in-image; chglim holding the docked cell at its ceiling; pstore preserving every boot; battery ~99 % on USB.
 
 ## 2026-12-18 (session 22): f2fs rollback, the hotspot mystery, gesture verified, netmgr v1, scan saturation
 
@@ -925,23 +941,32 @@ busybox lacks a `crc32` applet — mark_slot computes it in C.
 - [x] Boot our own OS → console, persistent SSH + A/B self-marking, WiFi auto-join, Tailscale,
       wireless A/B self-flash (both directions), v4.3 → v4.13 (screen, telemetry, power policy,
       reserve mode). **All done — sessions 1–22.**
-- [ ] **R1Base v4.14 (= r1walkie 0.4):** init.sh — boot-path `ip link up` + 60 s association
-      window; 6f3 watchdog → netmgr; mon.c honest tailnet line; bake netmgr + wifi-addnet +
-      gesture btnw into the image; consider pstore mount (ramoops params exist in the cmdline;
-      nothing is mounted → panic capture currently impossible). Build → flash → verify.
-- [ ] **F1/F2 fault-injection tests** on the bench (user approval required — consent gate applies)
-      — netmgr heal + freeze-detector; then F4/F6/F7 per the test plan. Re-deploy netmgr first
-      (dormant since the 14:40 power cycle).
-- [ ] **Hotspot dwell test (proposed):** join the iPhone hotspot, stay associated 30–60 min, log
-      state — proves walkie standby over hotspot (F5 proved the join).
-- [ ] **Publish v4.13/0.3 + v4.14/0.4** (sanitise + leak check; diff clone vs local tree first).
+- [x] **R1Base v4.14 (= r1walkie 0.4)** — **DONE 2026-12-19 (session 23):** built (sha
+      729a5d67…0300ea), flashed slot a through the guarded A/B flow, booted + verified:
+      boot-path `ip link up` + 60 s window, 6f3 watchdog → netmgr (in-image), honest tailnet
+      line, gesture btnw + wifi-addnet + netmgr + chglim baked in, pstore mounted with
+      per-boot record preservation. Follow-up for the next build: poller liveness probes for
+      netmgr/chglim via pidfiles (patched in tree).
+- [x] **F1/F2 fault-injection tests** — **PASS 2026-12-19 (session 23):** F1 (kill supplicant)
+      healed in 35 s via L1; F2 (interface down) healed ~45 s via L2 @61 s, RESTORED @74 s;
+      no reboots, final state healthy (test-plan results log). F4/F6/F7 remain open.
+- [ ] **Hotspot dwell test — ARMED 2026-12-19 01:10:** dwell-watch.sh on the device (2 h
+      window); on first beacon dwell-test.sh runs 45 min of sampling + tailnet pings, then
+      restores home. Proves walkie standby over hotspot (F5 proved the join). Results:
+      /data/log/dwell.log + dwell-watch.log.
+- [x] **Publish v4.13/0.3** (DONE 2026-12-19) — subagent sanitisation + independent leak-check PASS;
+      pushed r1base `0341faa` + r1walkie `1b8af27`, remotes verified.
+- [ ] **Publish v4.14/0.4** — batch staged in the clones; sanitisation round 2 PASS; independent
+      leak check next; push waits for the user's go-ahead. Same gate as 0.3.
 - [ ] **r1walkie appliance scaffold** (the appliance workstream): Rust daemon
       per `research/r1walkie-appliance-plan.md` — sentinel + supervised wrapper + crash-loop
       auto-disable first, then audio bring-up (PTT hold → pcmC0D1c → stream), then UI takeover
       (absorbing btnw responsibilities incl. gesture + reserve gating).
-- [ ] WiFi reception investigation close-out: read the completed 300-cycle xray run; under the
-      user's premise (phone beacons continuously), pursue bgscan / target-search mode / driver
-      inspection if R1-side misses persist.
+- [ ] WiFi reception investigation close-out: **xray read DONE (session 23)** — 390 cycles, 17
+      sightings all inside one ~6-min window at −24…−29 dBm (≈46 % in-window detection), then
+      ~50 min of total blindness (the iOS hotspot stops beaconing after ~6 min idle). The R1
+      misses ~half of ACTIVE beacons → R1-side levers (bgscan / target-search mode / driver
+      inspection) remain, deferred to v4.15.
 - [ ] Housekeeping: clean /data test artifacts after the WiFi investigation closes (voltlog/burn/
       roamtest/xray/f5-watch files + logs).
 - [ ] Keep a known-good slot before any experimental flash (A/B floor) — and remember the lz4

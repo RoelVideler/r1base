@@ -254,3 +254,18 @@ presses within any 3 s span → vibration feedback (reserve-gated) → kmsg line
 - Publication: FINDINGS sessions 19–22 + v4.13/0.3 release (r1base 4.x /
   r1walkie 0.3) ship with this batch; v4.14/0.4 publishes together with the
   v4.14 image after sanitisation + leak check.
+---
+
+## Results log — 2026-12-19 (session 23)
+
+**F1 (kill wpa_supplicant) — PASS.** Killed 00:51:28 → netmgr LINK LOST 00:51:37 (9 s, check=10 s) → L1 "supplicant dead (down 20s) — restarting" 00:51:57 → COMPLETED by 00:52:03 (35 s total) → tailnet ping OK. The v4.4 watchdog froze permanently on this exact input (twice, 2026-12-18).
+
+**F2 (ip link set wlan0 down) — PASS.** Down 00:52:04 → INTERFACE_DISABLED → L1 held (supplicant alive; "letting it retry; escalating at 61s") → L2 full interface reset 00:52:38 → SCANNING → COMPLETED 00:52:49 (~45 s) → RESTORED 00:52:51 "after 74s (peak level L2)" → tailnet stable within a minute. Note: netmgr never observed healthy between F1's heal and F2's injection (1 s apart), so its "down 61s" is honest continuous-loss accounting, not an AGE leak.
+
+No reboots at any point; final netmgr state healthy; every ladder call timeout-bounded as designed.
+
+**Ground rule 9 (new):** busybox `nohup` and `timeout` cannot exec shell scripts on this kernel — ENOEXEC ("Exec format error") even for a valid `#!/bin/sh`, mode 755, on ramdisk or /data. Bare `&` from ash and `sh script` work; ELF binaries are fine under `timeout`. Launch scripts as `nohup sh script &`; never `timeout script`. (Same root cause as the voltlog.sh "Exec format" workaround of Dec 17.)
+
+**F6 (dwell) — ARMED 01:10.** Hotspot OFF at the 01:05 probe (8 APs scanned, no beacon). dwell-watch.sh runs on the device: scans every ~30 s for a 2 h window; on first beacon it runs dwell-test.sh (join hotspot → 45 min × 30 s samples of state/ssid/signal/lease/uptime/temp + tailnet ping every 5 min → restore home). Logs: /data/log/dwell.log, /data/log/dwell-watch.log. Caveat: associated-mode scans are dwell-limited (ap9), so detection latency is unbounded within the window.
+
+**ap9 xray final numbers (390 cycles, 22:35–23:42):** 17 sightings (4.4 %), all ch 6 at −24…−29 dBm, two rotating BSSIDs — every one inside a single ~6-minute window (22:46:58–22:52:57; in-window detection ≈ 46 % of scans), then ~50 minutes of total blindness (~250 cycles). Reading: the R1 misses about half of ACTIVE beacons (the R1-side dwell/scan-scheduling effect is real — user premise upheld), and the iOS hotspot stops beaconing after ~6 min idle (user's own words: "it times out after a while… can't prevent that") — the long blind stretches are phone-side silence, not R1 deafness, and the daytime Android/Tesla-vs-R1 observations were unlucky-timing windows on both sides. Target-search mode + bgscan remain the R1-side levers — deferred out of v4.14, queued for v4.15.

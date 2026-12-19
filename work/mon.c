@@ -461,17 +461,39 @@ static void do_fast(void) {
     }
     if (dp) closedir(dp);
 
-    /* tailscale0 has an IPv4? */
+    /* tailscale0 address AND an underlay default route? (v4.14 honest line:
+       tailscale0 keeps its IPv4 when the underlay dies — that used to read
+       "up"; nuri = has an address but no default route, down = no address) */
     struct ifaddrs *ifa = NULL, *cur;
+    int ts_ip = 0, underlay = 0;
     if (getifaddrs(&ifa) == 0) {
         for (cur = ifa; cur; cur = cur->ifa_next)
             if (cur->ifa_addr && cur->ifa_addr->sa_family == AF_INET &&
                 cur->ifa_name && !strcmp(cur->ifa_name, "tailscale0")) {
-                strcpy(ts, "up");
+                ts_ip = 1;
                 break;
             }
         freeifaddrs(ifa);
     }
+    {
+        char rl[256];
+        f = fopen("/proc/net/route", "r");
+        if (f) {
+            if (fgets(rl, sizeof rl, f)) { } /* header */
+            while (fgets(rl, sizeof rl, f)) {
+                char ifn[32], dst[16];
+                if (sscanf(rl, "%31s %15s", ifn, dst) == 2 &&
+                    !strcmp(dst, "00000000") && strcmp(ifn, "tailscale0")) {
+                    underlay = 1;
+                    break;
+                }
+            }
+            fclose(f);
+        }
+    }
+    if (ts_ip && underlay)   strcpy(ts, "up");
+    else if (ts_ip)          strcpy(ts, "nuri");
+    else                     strcpy(ts, "down");
 
     printf("%s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s\n",
            mic, acc, gyro, bat, batv, batma, batst, batc, chg,
